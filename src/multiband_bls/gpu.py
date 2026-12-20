@@ -40,7 +40,7 @@ from ._common import (  # noqa: F401  (_grid_params/_log_widths: used by tests a
 from ._prep import auto_nbins
 from ._validate import _check_sign, _validate_search_params
 from .api import _search
-from .engine import CapabilityError, RunOptions, SegmentSpec
+from .engine import CapabilityError, RunOptions
 from .result import BLSResult
 
 logger = logging.getLogger(__name__)
@@ -118,11 +118,11 @@ _FAST_BOX_SINGLE_SRC = _FAST_HELPERS + _source("fast_single.cu")
 _FAST_BOX_MULTI_SRC = _FAST_HELPERS + _source("fast_multi.cu")
 
 _single_kernel: Any = None
-_fast_single_kernel: Any = None
+_fast_single_kernels: dict[tuple[int, bool], Any] = {}  # per launch-bounds block hint
 # Multiband kernels are specialised on the band count (-DNB) so the per-band loops
 # unroll; one compiled kernel per (n_bands, with_k), built on first use.
 _multi_kernels: dict[int, Any] = {}
-_fast_multi_kernels: dict[tuple[int, bool, int], Any] = {}
+_fast_multi_kernels: dict[tuple[int, bool, int, bool], Any] = {}
 _smem_per_sm: int = 102400  # updated at first _kernels() call from device attributes
 _max_smem: int = 65536  # updated at first _kernels() call from device attributes
 
@@ -149,7 +149,7 @@ def _opt_in_smem(kernel: Any) -> Any:
 
 
 def _kernels() -> None:
-    global _single_kernel, _fast_single_kernel, _max_smem, _smem_per_sm
+    global _single_kernel, _max_smem, _smem_per_sm
     if _single_kernel is None:
         import cupy as cp
 
@@ -157,10 +157,24 @@ def _kernels() -> None:
         _max_smem = attrs["MaxSharedMemoryPerBlockOptin"]
         _smem_per_sm = attrs["MaxSharedMemoryPerMultiprocessor"]
         _single_kernel = _opt_in_smem(cp.RawKernel(_SINGLE_SRC, "eebls_kernel"))
-        _fast_single_kernel = _opt_in_smem(
-            cp.RawKernel(_FAST_BOX_SINGLE_SRC, "eebls_fast_kernel")
-        )
     # the multiband kernels are built per band count by the *_multi_kernel getters
+
+
+def _fast_single_kernel_for(shared: int, with_arg: bool = False) -> Any:
+    """Fast single-band kernel with the launch-bounds block hint for ``shared`` bytes.
+
+    ``with_arg`` selects the variant that also writes the winning window."""
+    _kernels()
+    minb = _min_blocks_hint(shared)
+    k = _fast_single_kernels.get((minb, with_arg))
+    if k is None:
+        import cupy as cp
+
+        opts = (f"-DMINB={minb}",) + (("-DWITH_ARG",) if with_arg else ())
+        k = _opt_in_smem(cp.RawKernel(_FAST_BOX_SINGLE_SRC, "eebls_fast_kernel",
+                                      options=opts))
+        _fast_single_kernels[(minb, with_arg)] = k
+    return k
 
 
 def _multi_kernel_for(n_bands: int) -> Any:
@@ -182,7 +196,8 @@ def _min_blocks_hint(shared: int) -> int:
     return max(1, min(4, _smem_per_sm // (shared + 1024)))
 
 
-def _fast_multi_kernel_for(n_bands: int, with_k: bool, shared: int) -> Any:
+def _fast_multi_kernel_for(n_bands: int, with_k: bool, shared: int,
+                           with_arg: bool = False) -> Any:
     """Fast multiband kernel specialised for ``n_bands`` bands (cached).
 
     ``with_k`` selects the variant that also writes ``n_bands_used``; ``shared`` is the
@@ -190,13 +205,14 @@ def _fast_multi_kernel_for(n_bands: int, with_k: bool, shared: int) -> Any:
     """
     _kernels()
     minb = _min_blocks_hint(shared)
-    k = _fast_multi_kernels.get((n_bands, with_k, minb))
+    k = _fast_multi_kernels.get((n_bands, with_k, minb, with_arg))
     if k is None:
         import cupy as cp
 
-        opts = (f"-DNB={n_bands}", f"-DMINB={minb}") + (("-DWITH_K",) if with_k else ())
+        opts = ((f"-DNB={n_bands}", f"-DMINB={minb}") + (("-DWITH_K",) if with_k else ())
+                + (("-DWITH_ARG",) if with_arg else ()))
         k = _opt_in_smem(cp.RawKernel(_FAST_BOX_MULTI_SRC, "meebls_fast_kernel", options=opts))
-        _fast_multi_kernels[(n_bands, with_k, minb)] = k
+        _fast_multi_kernels[(n_bands, with_k, minb, with_arg)] = k
     return k
 
 
@@ -260,7 +276,7 @@ def eebls_gpu(
     if nbins is None:
         nbins = auto_nbins(q_min)
     return _search("binned", False, (t, y, dy), freqs_np,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign), backend="gpu")
 
 
@@ -314,7 +330,7 @@ def multiband_eebls_gpu(
     if nbins is None:
         nbins = auto_nbins(q_min)
     return _search("binned", True, bands, freqs_np,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign),
                    rescale_errors=rescale_errors, backend="gpu")
 
@@ -405,7 +421,7 @@ def eebls_gpu_fast(
     dlogq = _check_dlogq(dlogq, "eebls_gpu_fast")
     coarse_factor, n_refine = _check_coarse(coarse_factor, n_refine, "eebls_gpu_fast")
     return _search("fast", False, (t, y, dy), freqs_np,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign, dlogq=dlogq,
                               coarse_factor=coarse_factor, n_refine=n_refine),
                    backend="gpu")
@@ -499,7 +515,7 @@ def multiband_eebls_gpu_fast(
     coarse_factor, n_refine = _check_coarse(coarse_factor, n_refine,
                                             "multiband_eebls_gpu_fast")
     return _search("fast", True, bands, freqs_np,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign, dlogq=dlogq,
                               coarse_factor=coarse_factor, n_refine=n_refine,
                               compute_n_bands_used=compute_n_bands_used),

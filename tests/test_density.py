@@ -11,13 +11,15 @@ from multiband_bls import (
     bls,
     density_duration_bounds,
     density_frequency_grid,
+    gpu_available,
 )
+from multiband_bls._common import _log_widths
 from multiband_bls.density import RHO_SUN, central_duration_fraction
 from multiband_bls.engine import (
     BestFit,
+    DurationSpec,
     Implementation,
     RunOutput,
-    SegmentSpec,
     execute,
 )
 
@@ -70,38 +72,91 @@ def _prior(**kw):
     return DensityPrior(RHO, **kw)
 
 
-def test_segments_cover_grid_and_bound_physical_q():
+def test_spec_follows_the_physical_range_at_every_frequency():
     rng = np.random.default_rng(0)
     freqs = rng.permutation(np.geomspace(0.1, 20.0, 400))  # unsorted input
-    segs = _prior(q_step=1.3).segments(freqs, binned=True)
-    assert len(segs) > 3
-    idx = np.concatenate([i for i, _ in segs])
-    assert np.array_equal(np.sort(idx), np.arange(freqs.size))  # every frequency, once
-    for sel, spec in segs:
-        lo, hi = density_duration_bounds(freqs[sel], RHO)
-        assert spec.q_min <= lo.min() * (1 + 1e-12) and spec.q_max >= hi.max() * (1 - 1e-12)
-        assert hi.max() / hi.min() <= 1.3 * 1.0001 or spec.q_max == pytest.approx(0.25)
+    spec = _prior().spec(freqs, binned=True)
+    lo, hi = density_duration_bounds(freqs, RHO)
+    # the range is the physical one, up to the widening that puts a whole bin inside it
+    np.testing.assert_array_equal(spec.q_min[~spec.widened], lo[~spec.widened])
+    np.testing.assert_array_equal(spec.q_max[~spec.widened], hi[~spec.widened])
+    one_bin = 1.0 / spec.nbins
+    assert np.all(spec.q_min >= lo - one_bin) and np.all(spec.q_max <= hi + one_bin)
+    assert np.all(spec.kmi >= spec.q_min * spec.nbins - 1e-9)
+    assert np.all(spec.kma <= spec.q_max * spec.nbins + 1e-9)
     # long periods get a narrower minimum width and so more bins
-    nb = [spec.nbins for _, spec in sorted(segs, key=lambda x: freqs[x[0]][0])]
-    assert nb == sorted(nb, reverse=True)
-    assert all(spec.nbins is None for _, spec in _prior().segments(freqs, binned=False))
-
-
-def test_segment_ends_when_lower_bound_grows_even_if_upper_is_capped():
-    # q_hi is pinned at q_cap for both, but q_lo differs ~7x: must not share a segment
-    segs = _prior().segments(np.array([2.0, 20.0]), binned=True)
-    assert len(segs) == 2
-    for sel, spec in segs:
-        lo, hi = density_duration_bounds(np.array([2.0, 20.0])[sel], RHO)
-        assert spec.q_min == pytest.approx(lo.min()) and spec.q_max >= hi.max() * (1 - 1e-12)
+    assert np.all(np.diff(spec.nbins[np.argsort(freqs)]) <= 0)
+    sparse = _prior().spec(freqs, binned=False)
+    assert sparse.nbins is None
+    np.testing.assert_array_equal(sparse.q_min, lo)
 
 
 def test_unrepresentable_width_range_is_widened():
     # q ~ 0.0764 at 1/day with 65 bins: no integer width fits, so q_max moves up to one
-    prior = DensityPrior((1.0, 1.0), (1.0, 1.0))
-    ((_, spec),) = prior.segments(np.array([1.0]), binned=True)
-    assert spec.q_max > spec.q_min
-    assert np.ceil(spec.q_min * spec.nbins - 1e-9) <= np.floor(spec.q_max * spec.nbins + 1e-9)
+    spec = DensityPrior((1.0, 1.0), (1.0, 1.0)).spec(np.array([1.0]), binned=True)
+    assert spec.widened[0] and spec.q_max[0] > spec.q_min[0]
+    assert spec.kmi[0] == spec.kma[0]
+
+
+def test_duration_spec_rejects_what_the_cores_cannot_search():
+    good = DurationSpec.fixed(3, 0.05, 0.1, 100)
+    nb, kmi, kma = good.nbins, good.kmi, good.kma
+    for bad in ((nb, kmi * 0, kma), (nb, kma + 1, kma), (nb, kmi, nb + 1),
+                (nb * 2000, kmi, kma)):
+        with pytest.raises(ValueError, match="DurationSpec"):
+            DurationSpec(good.q_min, good.q_max, good.widened, *bad)
+    with pytest.raises(ValueError, match="one entry per frequency"):
+        DurationSpec(good.q_min, good.q_max[:2], good.widened)
+    with pytest.raises(ValueError, match="max_nbins"):
+        DensityPrior(RHO, max_nbins=200_000)
+
+
+def test_width_table_is_log_widths_per_frequency():
+    spec = _prior().spec(np.geomspace(0.1, 20.0, 300), binned=True)
+    widths, offsets, profile = spec.width_table(0.3)
+    for i in (0, 57, 150, 299):
+        p = profile[i]
+        np.testing.assert_array_equal(widths[offsets[p]:offsets[p + 1]],
+                                      _log_widths(int(spec.kmi[i]), int(spec.kma[i]), 0.3))
+    assert spec.width_table(0.3)[0] is widths  # built once
+
+
+def test_default_bins_match_auto_nbins():
+    freqs = np.geomspace(0.05, 20.0, 400)
+    spec = _prior().spec(freqs, binned=True)
+    want = np.clip(np.round(5.0 / density_duration_bounds(freqs, RHO)[0]), 50, 500)
+    np.testing.assert_array_equal(spec.nbins, want)
+
+
+def test_max_nbins_and_bins_per_qmin_set_the_bin_count():
+    # white-dwarf host: rho ~ 3e5 solar, giant companion -> q ~ 4e-4 at 16 d
+    prior = DensityPrior((2.9e5, 2.9e5), (2.0, 14.0), bins_per_qmin=3.0, max_nbins=8000)
+    freqs = np.array([1.0 / 16.0, 1.0, 10.0])
+    spec = prior.spec(freqs, binned=True)
+    q_lo = prior.bounds(freqs)[0]
+    np.testing.assert_array_equal(spec.nbins, np.clip(np.round(3.0 / q_lo), 50, 8000))
+    assert spec.nbins.max() > 500
+    for kw in ({"bins_per_qmin": 0.5}, {"bins_per_qmin": np.nan}, {"max_nbins": 10},
+               {"max_nbins": 600.5}):
+        with pytest.raises(ValueError):
+            DensityPrior(RHO, **kw)
+
+
+@pytest.mark.skipif(not gpu_available(), reason="needs CuPy and a CUDA device")
+def test_gpu_fast_with_thousands_of_bins_matches_cpu():
+    rng = np.random.default_rng(11)
+    period = 3.0
+    t = _transit(period, 1.0, rng, n=1500)[0]
+    q = 0.003  # a white-dwarf-like narrow eclipse
+    y = 1.0 - 0.5 * (((t / period + 0.2) % 1.0) < q) + rng.normal(0.0, 0.02, t.size)
+    prior = DensityPrior((2.9e5, 2.9e5), (2.0, 14.0), bins_per_qmin=3.0, max_nbins=6000)
+    freqs = 1.0 / period + np.arange(-200, 201) * 1e-6
+    cfg = SearchConfig(density_prior=prior, sign="negative")
+    gpu = bls((t, y, np.full(t.size, 0.02)), freqs, method="fast", backend="gpu", config=cfg)
+    cpu = bls((t, y, np.full(t.size, 0.02)), freqs, method="fast", backend="cpu", config=cfg)
+    assert gpu.nbins.max() > 500
+    assert gpu.best_period == pytest.approx(period, rel=1e-3)
+    np.testing.assert_allclose(gpu.power, cpu.power, rtol=1e-3, atol=1e-4)
 
 
 def test_config_exclusivity_and_defaults():
@@ -112,8 +167,6 @@ def test_config_exclusivity_and_defaults():
     assert SearchConfig().resolve_q("sparse") == (0.01, 0.15)
     assert SearchConfig().resolve_q("binned") == (0.01, 0.10)
     assert SearchConfig(q_min=0.02, q_max=0.2).resolve_q("fast") == (0.02, 0.2)
-    with pytest.raises(ValueError, match="q_step"):
-        DensityPrior(RHO, q_step=1.0)
 
 
 class _Fake(Implementation):
@@ -144,24 +197,25 @@ def _prep(denom=1.0):
     return Prepared(denom)
 
 
-def test_executor_n_bands_used_is_all_or_nothing():
+def test_executor_passes_n_bands_used_and_durations_through():
     f = np.array([20.0, 0.1])
-    segs = _prior().segments(f, binned=True)
-    assert len(segs) == 2
+    spec = _prior().spec(f, binned=True)
     from multiband_bls.engine import RunOptions
-    res = execute(_Fake([True, False]), _prep(), f, segs, RunOptions())
+    res = execute(_Fake([False]), _prep(), f, spec, RunOptions())
     assert res.n_bands_used is None
-    res = execute(_Fake([True]), _prep(), f, segs, RunOptions())
+    res = execute(_Fake([True]), _prep(), f, spec, RunOptions())
     np.testing.assert_array_equal(res.n_bands_used, [3, 3])
     assert res.method == "binned" and res.backend == "cpu"
-    assert res.segments is not None and len(res.segments) == 2
+    np.testing.assert_array_equal(res.nbins, spec.nbins)
+    with pytest.raises(ValueError, match="one entry per frequency"):
+        execute(_Fake([True]), _prep(), f[:1], spec, RunOptions())
 
 
 def test_executor_no_detection_reports_callers_first_frequency():
     from multiband_bls.engine import RunOptions
     f = np.array([20.0, 2.0])
-    segs = _prior().segments(f, binned=True)
-    res = execute(_Fake([False], power=np.zeros_like), _prep(), f, segs, RunOptions())
+    spec = _prior().spec(f, binned=True)
+    res = execute(_Fake([False], power=np.zeros_like), _prep(), f, spec, RunOptions())
     assert np.all(res.power == 0.0) and not res.has_solution
     assert res.best_frequency == 20.0 and res.best_period == pytest.approx(0.05)
 
@@ -169,18 +223,18 @@ def test_executor_no_detection_reports_callers_first_frequency():
 def test_executor_orders_power_like_the_caller_and_keeps_best():
     from multiband_bls.engine import RunOptions
     f = np.array([5.0, 0.2, 1.0, 12.0])
-    segs = _prior().segments(f, binned=True)
-    res = execute(_Fake([False]), _prep(), f, segs, RunOptions())
+    spec = _prior().spec(f, binned=True)
+    res = execute(_Fake([False]), _prep(), f, spec, RunOptions())
     np.testing.assert_array_equal(res.power, f)  # power[i] belongs to frequency[i]
     assert res.best_frequency == 12.0 and res.has_solution
 
 
-def test_single_segment_executor_passes_frequencies_through_untouched():
+def test_executor_passes_frequencies_through_untouched():
     from multiband_bls.engine import RunOptions
     fake = _Fake([False])
-    f = np.array([3.0, 1.0, 2.0])  # unsorted, one fixed-q segment
-    execute(fake, _prep(), f, [(slice(None), SegmentSpec(0.01, 0.1, 100))], RunOptions())
-    assert fake.calls[0][0] is f or np.array_equal(fake.calls[0][0], f)
+    f = np.array([3.0, 1.0, 2.0])  # unsorted
+    execute(fake, _prep(), f, DurationSpec.fixed(3, 0.01, 0.1, 100), RunOptions())
+    np.testing.assert_array_equal(fake.calls[0][0], f)
 
 
 def _transit(period, rho, rng, n=400, sigma=0.01, depth=0.05, baseline=60.0):
@@ -200,7 +254,7 @@ def test_recovers_transit_with_density_grid(period):
     assert res.best_period == pytest.approx(period, rel=2e-3)
     assert res.best_duration == pytest.approx(q * period, rel=0.5)
     assert res.power.shape == res.frequency.shape
-    assert res.segments is not None and len(res.segments) > 1
+    assert np.unique(res.q_min).size > 1
 
 
 def test_multiband_methods_recover_with_density_prior():
@@ -233,8 +287,7 @@ def test_q_floor_clamps_lower_bound_and_coarsens_grid():
     assert np.all(prior.bounds(f)[0] >= 0.01)
     t = np.linspace(0.0, 30.0, 200)
     assert prior.grid(t, 0.5, 100.0).size < DensityPrior(RHO).grid(t, 0.5, 100.0).size
-    for seg in prior.segments(1.0 / np.geomspace(0.5, 100.0, 500), binned=False)[0:]:
-        assert seg[1].q_min >= 0.01
+    assert np.all(prior.spec(1.0 / np.geomspace(0.5, 100.0, 500), binned=False).q_min >= 0.01)
     for bad in (0.0, -1.0, 0.3):  # <= 0 or above q_cap (0.25)
         with pytest.raises(ValueError, match="q_floor"):
             DensityPrior(RHO, q_floor=bad)
@@ -249,8 +302,9 @@ def test_collapsed_range_at_cap_is_searchable_and_respects_cap(method):
     sparse search (half-open [q_min, q_max)) must still admit windows."""
     prior = DensityPrior((0.2, 5.0), q_floor=0.25, q_cap=0.25)
     freqs = np.array([0.5, 1.0, 2.0])
-    for _, spec in prior.segments(freqs, binned=method != "sparse"):
-        assert spec.q_max <= 0.25 + 1e-12 and spec.q_min < spec.q_max and spec.widened
+    spec = prior.spec(freqs, binned=method != "sparse")
+    assert np.all(spec.q_max <= 0.25 + 1e-12) and np.all(spec.q_min < spec.q_max)
+    assert spec.widened.all()
     # quarter-period eclipse at P = 1 d, one band and two
     t = np.arange(0.0, 20.0, 0.01)
     y = np.where((t % 1.0) < 0.25, 1.0, 0.0)
@@ -259,5 +313,4 @@ def test_collapsed_range_at_cap_is_searchable_and_respects_cap(method):
         res = bls(data, freqs, method=method, backend="cpu",
                   config=SearchConfig(density_prior=prior, min_points=1))
         assert res.power[1] > 0.5 and res.best_period == pytest.approx(1.0)
-        for rec in res.segments:
-            assert rec.q_max <= 0.25 + 1e-12
+        assert np.all(res.q_max <= 0.25 + 1e-12)

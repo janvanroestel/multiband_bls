@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** density-prior searches no longer cut the grid into segments; every frequency has its own duration range and bin count. `DensityPrior.q_step`, `DensityPrior.segments()`, `SegmentRecord` and `BLSResult.segments` are removed; use `BLSResult.q_min`, `q_max` and `nbins`. Density-prior power values change slightly; fixed-`q` results do not.
+
+### Added
+
+- `bls_plan()` and `bls(data, plan=plan)`: build the grid and width tables once for many stars.
+- `bls_batch()`: top-K peaks per star, with window, point counts, depth and `t0`; optional per-interval quotas and normalised ranking.
+- `group_by_density()`, `DensityPrior.from_rho_star()`, `BLSResult.chi2_flat` / `delta_chi2`.
+- `DensityPrior(bins_per_qmin=..., max_nbins=...)`: control the automatic bin count (defaults 5 and 500, results unchanged); needed for compact hosts such as white dwarfs.
+
 ## [0.3.2] — 2026-11-19
 
 ### Fixed

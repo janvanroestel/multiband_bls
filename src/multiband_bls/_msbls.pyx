@@ -143,7 +143,7 @@ cdef void _multiband_period(const double* phi, const double* wx,
 
 def msbls_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
                cnp.int64_t[::1] band, int n_bands, double[::1] freqs,
-               double q_min, double q_max, int min_points, double[::1] band_w,
+               double[::1] q_min, double[::1] q_max, int min_points, double[::1] band_w,
                double sign=0.0):
     """Scan a frequency grid for the multiband search.
 
@@ -199,7 +199,7 @@ def msbls_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
             band_s[i] = band[j]
         with nogil:
             _multiband_period(&phi_s[0], &wx_s[0], &w_s[0], &band_s[0], n,
-                              n_bands, period, q_min, q_max, min_points, sign,
+                              n_bands, period, q_min[fi], q_max[fi], min_points, sign,
                               &band_w[0], &band_n[0], &s_buf[0], &r_buf[0], &cnt_buf[0],
                               &contrib_buf[0], &dep_buf[0], out)
         pw[fi] = out[0]

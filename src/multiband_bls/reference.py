@@ -227,6 +227,7 @@ def sparse_bls_reference(
 
     bidx = int(best["idx"])
     return BLSResult(
+        chi2_flat=yy * float(np.sum(1.0 / np.asarray(dy, dtype=np.float64) ** 2)),
         frequency=freqs,
         power=variance_explained(power, yy),
         best_frequency=float(freqs[bidx]),
@@ -417,6 +418,7 @@ def multiband_sparse_bls_reference(
 
     bidx = cast(int, best["idx"])
     return BLSResult(
+        chi2_flat=chi2_flat,
         frequency=freqs,
         power=variance_explained(power, chi2_flat),
         best_frequency=float(freqs[bidx]),
@@ -584,6 +586,7 @@ def multiband_eebls_reference(
 
     bidx = cast(int, best["idx"])
     return BLSResult(
+        chi2_flat=chi2_flat,
         frequency=freqs,
         power=variance_explained(power, chi2_flat),
         best_frequency=float(freqs[bidx]),
@@ -697,6 +700,7 @@ def eebls_reference(
 
     bidx = int(best["idx"])
     return BLSResult(
+        chi2_flat=yy * float(np.sum(1.0 / np.asarray(dy, dtype=np.float64) ** 2)),
         frequency=freqs,
         power=variance_explained(power, yy),
         best_frequency=float(freqs[bidx]),

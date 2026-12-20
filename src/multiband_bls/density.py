@@ -6,8 +6,8 @@ duty cycle ``q = T / P`` proportional to ``P^(-2/3)`` for ``a >> R``. A search w
 fixed ``(q_min, q_max)`` therefore tests many widths no real transit can have, and its
 frequency step has to be small enough for the *narrowest* box at *every* period.
 
-The physics helpers here back :class:`multiband_bls.DensityPrior`, which splits a frequency
-grid into segments with their own ``(q_min, q_max, nbins)``; :func:`density_frequency_grid`
+The physics helpers here back :class:`multiband_bls.DensityPrior`, which gives every frequency
+its own ``(q_min, q_max, nbins)``; :func:`density_frequency_grid`
 builds the matching grid, whose step follows the (period-dependent) minimum duration, so it
 is uniform in ``f^(1/3)`` (Ofir 2014) rather than in ``f``.
 """
@@ -98,8 +98,10 @@ def density_duration_bounds(
     """
     rho_lo, rho_hi, eta_lo, eta_hi, q_cap = _check_ranges(
         density_range, duration_range, q_cap, q_floor)
-    q_lo = np.minimum(eta_lo * central_duration_fraction(frequency, rho_hi), q_cap)
-    q_hi = np.minimum(eta_hi * central_duration_fraction(frequency, rho_lo), q_cap)
+    at_hi = central_duration_fraction(frequency, rho_hi)
+    at_lo = at_hi if rho_lo == rho_hi else central_duration_fraction(frequency, rho_lo)
+    q_lo = np.minimum(eta_lo * at_hi, q_cap)
+    q_hi = np.minimum(eta_hi * at_lo, q_cap)
     if q_floor is not None:
         q_lo, q_hi = np.maximum(q_lo, q_floor), np.maximum(q_hi, q_floor)
     return q_lo, q_hi

@@ -35,7 +35,7 @@ from ._common import _check_coarse, _check_dlogq, _check_n_threads
 from ._prep import auto_nbins
 from ._validate import _check_sign, _validate_search_params
 from .backends import get_implementation
-from .engine import RunOptions, SegmentSpec, execute
+from .engine import DurationSpec, RunOptions, execute
 from .result import BLSResult, SearchOptions
 
 logger = logging.getLogger(__name__)
@@ -52,16 +52,19 @@ def _search(
     multiband: bool,
     data: Any,
     freqs: Array,
-    spec: SegmentSpec,
+    widths: tuple[float, float] | tuple[float, float, int],
     opts: RunOptions,
     rescale_errors: bool = False,
     backend: str = "cpu",
 ) -> BLSResult:
-    """Prepare ``data`` once and run a single-segment search (the legacy entry points)."""
+    """Prepare ``data`` once and run a fixed-``q`` search (the legacy entry points).
+
+    ``widths`` is ``(q_min, q_max[, nbins])``.
+    """
     impl = get_implementation(method, backend, multiband)
     prep = impl.prepare(data, rescale_errors)  # type: ignore[attr-defined]
     info = SearchOptions(rescale_errors=rescale_errors, requested_backend=backend)
-    return execute(impl, prep, freqs, [(slice(None), spec)], opts, info)
+    return execute(impl, prep, freqs, DurationSpec.fixed(freqs.size, *widths), opts, info)
 
 
 
@@ -115,7 +118,7 @@ def sparse_bls(
     freqs, min_points, _ = _validate_search_params(
         frequencies, q_max, min_points, q_min=q_min
     )
-    return _search("sparse", False, (t, y, dy), freqs, SegmentSpec(float(q_min), float(q_max)),
+    return _search("sparse", False, (t, y, dy), freqs, (float(q_min), float(q_max)),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign))
 
 
@@ -177,7 +180,7 @@ def eebls(
     if nbins is None:
         nbins = auto_nbins(q_min)
     return _search("binned", False, (t, y, dy), freqs,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign))
 
 
@@ -229,7 +232,7 @@ def multiband_sparse_bls(
     freqs, min_points, _ = _validate_search_params(
         frequencies, q_max, min_points, q_min=q_min
     )
-    return _search("sparse", True, bands, freqs, SegmentSpec(float(q_min), float(q_max)),
+    return _search("sparse", True, bands, freqs, (float(q_min), float(q_max)),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign),
                    rescale_errors=rescale_errors)
 
@@ -284,7 +287,7 @@ def multiband_eebls(
     if nbins is None:
         nbins = auto_nbins(q_min)
     return _search("binned", True, bands, freqs,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign),
                    rescale_errors=rescale_errors)
 
@@ -389,7 +392,7 @@ def eebls_fast(
     n_threads = _check_n_threads(n_threads, "eebls_fast")
     coarse_factor, n_refine = _check_coarse(coarse_factor, n_refine, "eebls_fast")
     return _search("fast", False, (t, y, dy), freqs,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign, dlogq=dlogq,
                               n_threads=n_threads, coarse_factor=coarse_factor,
                               n_refine=n_refine))
@@ -452,7 +455,7 @@ def multiband_eebls_fast(
     n_threads = _check_n_threads(n_threads, "multiband_eebls_fast")
     coarse_factor, n_refine = _check_coarse(coarse_factor, n_refine, "multiband_eebls_fast")
     return _search("fast", True, bands, freqs,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign, dlogq=dlogq,
                               n_threads=n_threads, coarse_factor=coarse_factor,
                               n_refine=n_refine),

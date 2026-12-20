@@ -120,8 +120,9 @@ cdef void _meebls_period(const double* t, const double* wx, const double* w,
 
 
 def meebls_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
-                cnp.int64_t[::1] band, int n_bands, double[::1] freqs, int nb,
-                double qmin, double qmax, int min_points, double[::1] band_w,
+                cnp.int64_t[::1] band, int n_bands, double[::1] freqs,
+                cnp.int32_t[::1] nbins, cnp.int32_t[::1] kmi, cnp.int32_t[::1] kma,
+                int min_points, double[::1] band_w,
                 double sign=0.0):
     """Scan a frequency grid for the binned multiband search.
 
@@ -133,12 +134,7 @@ def meebls_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
     cdef Py_ssize_t n = t.shape[0]
     cdef Py_ssize_t fi
 
-    cdef int kmi = <int>ceil(qmin * nb - 1e-9)
-    if kmi < 1:
-        kmi = 1
-    cdef int kma = <int>floor(qmax * nb + 1e-9)
-    if kma > nb:
-        kma = nb
+    cdef Py_ssize_t nb_max = int(np.max(nbins)) if nf else 1
 
     cdef cnp.ndarray[double, ndim=1] power = np.zeros(nf, dtype=np.float64)
     cdef double[::1] pw = power
@@ -147,9 +143,9 @@ def meebls_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
     cdef cnp.int64_t[::1] ku = k_used
     cdef double[::1] bd = best_depths
 
-    cdef double[::1] ybin = np.empty(n_bands * nb, dtype=np.float64)
-    cdef double[::1] rbin = np.empty(n_bands * nb, dtype=np.float64)
-    cdef cnp.int64_t[::1] cbin = np.empty(n_bands * nb, dtype=np.int64)
+    cdef double[::1] ybin = np.empty(n_bands * nb_max, dtype=np.float64)
+    cdef double[::1] rbin = np.empty(n_bands * nb_max, dtype=np.float64)
+    cdef cnp.int64_t[::1] cbin = np.empty(n_bands * nb_max, dtype=np.int64)
     cdef double[::1] s_buf = np.empty(n_bands, dtype=np.float64)
     cdef double[::1] r_buf = np.empty(n_bands, dtype=np.float64)
     cdef cnp.int64_t[::1] cnt_buf = np.empty(n_bands, dtype=np.int64)
@@ -166,8 +162,8 @@ def meebls_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
         f = freqs[fi]
         period = 1.0 / f
         with nogil:
-            _meebls_period(&t[0], &wx[0], &w_hat[0], &band[0], n, n_bands, nb,
-                           period, kmi, kma, min_points, sign, &band_w[0], &band_n[0],
+            _meebls_period(&t[0], &wx[0], &w_hat[0], &band[0], n, n_bands, nbins[fi],
+                           period, kmi[fi], kma[fi], min_points, sign, &band_w[0], &band_n[0],
                            &ybin[0], &rbin[0], &cbin[0], &s_buf[0], &r_buf[0],
                            &cnt_buf[0], &dep_buf[0], out)
         pw[fi] = out[0]

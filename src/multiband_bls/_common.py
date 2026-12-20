@@ -121,16 +121,16 @@ def _check_n_threads(n_threads: int, name: str) -> int:
     return int(n_threads)
 
 
-def _threaded_grid(kernel: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]],
-                   freqs: npt.NDArray[np.float64], n_threads: int) -> npt.NDArray[np.float64]:
-    """Run ``kernel(freq_chunk) -> power_chunk`` over ``freqs``, split over threads.
+def _threaded_grid(kernel: Callable[[npt.NDArray[np.intp]], npt.NDArray[np.float64]],
+                   index: npt.NDArray[np.intp], n_threads: int) -> npt.NDArray[np.float64]:
+    """Run ``kernel(index_chunk) -> power_chunk`` over ``index``, split over threads.
 
     The ``_fast`` Cython cores release the GIL for their whole frequency loop, so
     the chunks run in parallel. Four chunks per thread even out uneven chunk costs.
     """
-    if n_threads == 1 or freqs.size < 2 * n_threads:
-        return kernel(freqs)
-    chunks = np.array_split(freqs, 4 * n_threads)
+    if n_threads == 1 or index.size < 2 * n_threads:
+        return kernel(index)
+    chunks = np.array_split(index, 4 * n_threads)
     with ThreadPoolExecutor(n_threads) as pool:
         return np.concatenate(list(pool.map(kernel, chunks)))
 
@@ -149,7 +149,7 @@ def _coarse_active(n_freqs: int, coarse_factor: int) -> bool:
 
 
 def _coarse_eval(
-    evaluate: Callable[[npt.NDArray[np.float64]], npt.NDArray[np.float64]],
+    evaluate: Callable[[npt.NDArray[np.intp]], npt.NDArray[np.float64]],
     freqs: npt.NDArray[np.float64],
     coarse_factor: int,
     n_refine: int,
@@ -157,8 +157,9 @@ def _coarse_eval(
     """Raw power over ``freqs`` from a coarse pass plus local refinement, and which
     frequencies were actually evaluated (the rest hold interpolated values).
 
-    ``evaluate(f)`` returns the raw (unnormalised) power at the frequencies ``f``.
-    With ``coarse_factor == 1`` this is just ``evaluate(freqs)``. Otherwise every
+    ``evaluate(index)`` returns the raw (unnormalised) power at ``freqs[index]`` (indices,
+    so that per-frequency search settings are sliced with the frequencies).
+    With ``coarse_factor == 1`` this is just ``evaluate`` of every index. Otherwise every
     ``coarse_factor``-th frequency (plus the last) is evaluated first; the
     ``n_refine`` highest coarse samples that are at least two coarse steps apart
     are then refined by evaluating every grid frequency within one coarse step of
@@ -168,17 +169,17 @@ def _coarse_eval(
     """
     nf = freqs.size
     if not _coarse_active(nf, coarse_factor):
-        return evaluate(freqs), np.ones(nf, dtype=bool)
+        return evaluate(np.arange(nf, dtype=np.intp)), np.ones(nf, dtype=bool)
     if np.any(np.diff(freqs) <= 0.0):  # interpolation and the refine bands need ascending order
         # np.unique sorts and drops duplicates (which would otherwise recurse forever,
         # since a sorted array with repeats still fails the strict-ascent test).
-        uniq, inverse = np.unique(freqs, return_inverse=True)
-        p, m = _coarse_eval(evaluate, uniq, coarse_factor, n_refine)
+        uniq, first, inverse = np.unique(freqs, return_index=True, return_inverse=True)
+        p, m = _coarse_eval(lambda i: evaluate(first[i]), uniq, coarse_factor, n_refine)
         return p[inverse.ravel()], m[inverse.ravel()]
     idx_c: npt.NDArray[np.intp] = np.arange(0, nf, coarse_factor, dtype=np.intp)
     if idx_c[-1] != nf - 1:
         idx_c = np.append(idx_c, np.intp(nf - 1))
-    pc = evaluate(freqs[idx_c])
+    pc = evaluate(idx_c)
     picked: list[int] = []
     for c in np.argsort(pc)[::-1]:
         if all(abs(int(c) - q) >= 2 for q in picked):
@@ -192,7 +193,7 @@ def _coarse_eval(
     todo = np.flatnonzero(want)
     power = np.interp(freqs, freqs[idx_c], pc)
     if todo.size:
-        power[todo] = evaluate(freqs[todo])
+        power[todo] = evaluate(todo)
     power[idx_c] = pc
     evaluated = np.zeros(nf, dtype=bool)
     evaluated[idx_c] = True
@@ -208,4 +209,4 @@ def _coarse_to_fine(
 ) -> npt.NDArray[np.float64]:
     """Raw power over ``freqs`` from a coarse pass plus local refinement (see
     :func:`_coarse_eval`, which also reports which frequencies were evaluated)."""
-    return _coarse_eval(evaluate, freqs, coarse_factor, n_refine)[0]
+    return _coarse_eval(lambda i: evaluate(freqs[i]), freqs, coarse_factor, n_refine)[0]

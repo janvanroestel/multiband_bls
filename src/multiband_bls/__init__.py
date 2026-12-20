@@ -58,6 +58,8 @@ try:  # compiled cores are optional until the extension is built
         multiband_sparse_bls,
         sparse_bls,
     )
+    from .batch import BatchResult, bls_batch, group_by_density
+    from .plan import SearchPlan, bls_plan
     from .search import bls, bls_prepare
 except ImportError:  # pragma: no cover
     import warnings
@@ -81,6 +83,8 @@ except ImportError:  # pragma: no cover
 
     eebls_fast = multiband_eebls_fast = _fast_unavailable  # type: ignore[assignment]
     bls = bls_prepare = _fast_unavailable  # type: ignore[assignment]
+    bls_batch = bls_plan = group_by_density = _fast_unavailable  # type: ignore[assignment]
+    BatchResult = SearchPlan = None  # type: ignore[assignment,misc]
 
 # GPU (CuPy) backends -- import lazily; cupy itself is only needed at call time.
 # When the module can't be imported at all (missing compiled cores), the GPU
@@ -136,4 +140,9 @@ __all__ = [
     "density_duration_bounds",
     "density_frequency_grid",
     "coadd_bands",
+    "SearchPlan",
+    "bls_plan",
+    "bls_batch",
+    "BatchResult",
+    "group_by_density",
 ]

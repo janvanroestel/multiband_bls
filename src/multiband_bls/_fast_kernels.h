@@ -244,4 +244,72 @@ static double mbls_sweep_multi(const double *cy, const double *cr, const double 
     return best;
 }
 
+/* ---- argmax variants (second pass over a few picked frequencies) -------- */
+
+/* As mbls_sweep_single, also returning the winning start bin and width (start -1 if no
+ * window passed). Scalar loop: same arithmetic, hence the same maximum. */
+static double mbls_arg_single(const double *cy, const double *cr, const double *cc, int nb,
+                              const int *widths, int nw, double mp, double nmax,
+                              double sg, int *start, int *width)
+{
+    double best = 0.0;
+    *start = -1;
+    *width = 0;
+    for (int wi = 0; wi < nw; wi++) {
+        const int ww = widths[wi];
+        for (int i = 0; i < nb; i++) {
+            const int wrap = i + ww > nb, off = wrap ? ww - nb : ww;
+            const double sc = cc[i + off] + (wrap ? cc[nb] : 0.0) - cc[i];
+            if (sc < mp || sc > nmax) continue;
+            const double sy = cy[i + off] + (wrap ? cy[nb] : 0.0) - cy[i];
+            const double sr = cr[i + off] + (wrap ? cr[nb] : 0.0) - cr[i];
+            const double denom = sr * (1.0 - sr);
+            if (!(denom > 0.0) || !(sg * sy >= 0.0)) continue;
+            const double v = sy * sy / denom;
+            if (v > best) { best = v; *start = i; *width = ww; }
+        }
+    }
+    return best;
+}
+
+static double mbls_arg_multi(const double *cy, const double *cr, const double *cc,
+                             const double *ct, int n_bands, int nb, const int *widths,
+                             int nw, double mp, const double *band_w, const double *band_n,
+                             double sg, int *start, int *width)
+{
+    const long L = nb + 1;
+    double best = 0.0;
+    *start = -1;
+    *width = 0;
+    for (int wi = 0; wi < nw; wi++) {
+        const int ww = widths[wi];
+        for (int i = 0; i < nb; i++) {
+            const int wrap = i + ww > nb, off = wrap ? ww - nb : ww;
+            if (ct[i + off] + (wrap ? ct[nb] : 0.0) - ct[i] < mp) continue;
+            double acc = 0.0;
+            for (int b = 0; b < n_bands; b++) {
+                const double *y = cy + b * L, *r = cr + b * L, *c = cc + b * L;
+                const double sc = c[i + off] + (wrap ? c[nb] : 0.0) - c[i];
+                const double sy = y[i + off] + (wrap ? y[nb] : 0.0) - y[i];
+                const double sr = r[i + off] + (wrap ? r[nb] : 0.0) - r[i];
+                const double denom = sr * (1.0 - sr);
+                if (sc >= 1.0 && sc < band_n[b] && denom > 0.0 && sg * sy >= 0.0)
+                    acc += band_w[b] * sy * sy / denom;
+            }
+            if (acc > best) { best = acc; *start = i; *width = ww; }
+        }
+    }
+    return best;
+}
+
+/* (count, sum wx, sum w) of the window of one band's prefix sums. */
+static void mbls_window_sums(const double *cy, const double *cr, const double *cc, int nb,
+                             int start, int width, double *out)
+{
+    const int wrap = start + width > nb, off = wrap ? width - nb : width;
+    out[0] = cc[start + off] + (wrap ? cc[nb] : 0.0) - cc[start];
+    out[1] = cy[start + off] + (wrap ? cy[nb] : 0.0) - cy[start];
+    out[2] = cr[start + off] + (wrap ? cr[nb] : 0.0) - cr[start];
+}
+
 #endif

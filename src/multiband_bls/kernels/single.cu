@@ -5,17 +5,19 @@
 extern "C" __global__ __launch_bounds__(256)
 void eebls_kernel(const double* __restrict__ t, const double* __restrict__ wx,
                   const double* __restrict__ w, int n, int nf,
-                  const double* __restrict__ freqs, int nb, int kmi, int kma,
+                  const double* __restrict__ freqs, const int* __restrict__ nbv,
+                  const int* __restrict__ kmiv, const int* __restrict__ kmav,
                   int min_bin_points, double* power, double sg) {
     extern __shared__ double sh[];           // ybin[nb], rbin[nb], cbin[nb]
-    double* ybin = sh;
-    double* rbin = sh + nb;
-    double* cbin = sh + 2 * nb;
     int tid = threadIdx.x;
     __shared__ double red[256];              // sized for _THREADS = 256
 
     for (int f = blockIdx.x; f < nf; f += gridDim.x) {
         double freq = __ldg(&freqs[f]);
+        const int nb = __ldg(&nbv[f]), kmi = __ldg(&kmiv[f]), kma = __ldg(&kmav[f]);
+        double* ybin = sh;
+        double* rbin = sh + nb;
+        double* cbin = sh + 2 * nb;
 
         for (int b = tid; b < nb; b += blockDim.x) { ybin[b] = 0; rbin[b] = 0; cbin[b] = 0; }
         __syncthreads();
