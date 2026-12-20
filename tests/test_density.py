@@ -17,9 +17,9 @@ from multiband_bls._common import _log_widths
 from multiband_bls.density import RHO_SUN, central_duration_fraction
 from multiband_bls.engine import (
     BestFit,
+    DurationSpec,
     Implementation,
     RunOutput,
-    DurationSpec,
     execute,
 )
 

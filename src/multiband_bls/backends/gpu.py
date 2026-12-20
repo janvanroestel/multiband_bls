@@ -37,6 +37,7 @@ from ..engine import (
     Prepared,
     RunOptions,
     RunOutput,
+    Windows,
 )
 
 logger = logging.getLogger(__name__)
@@ -281,6 +282,8 @@ class FastGpuSingle(_GpuBase):
                         tlo=cp.asarray(t_lo, dtype=cp.float32),
                         wx=cp.asarray(wx, dtype=cp.float32),
                         w=cp.asarray(w_hat, dtype=cp.float32))
+        prep.flux_scale, prep.t_offset = f_scale, t_offset
+        prep.band_n = np.array([t.shape[0]])  # type: ignore[attr-defined]
         return prep
 
     def check_frequencies(self, prep: Prepared, freqs: Array, opts: RunOptions) -> None:
@@ -288,36 +291,69 @@ class FastGpuSingle(_GpuBase):
         p: Any = prep
         _k._check_fast_float32(p.host["t_c"], freqs, self.fname)
 
+    def _kernel(self, spec: DurationSpec, with_arg: bool) -> tuple[Any, int]:
+        nbins = spec.max_nbins
+        # float32: ybin + rbin + cbin [nb] + warp_max[8] (+ int warp_arg[16])
+        shared = (3 * nbins + (24 if with_arg else 8)) * 4
+        kernel = _k._fast_single_kernel_for(shared, with_arg)
+        _check_shared(shared, kernel, "eebls_gpu_fast", f"3 * nbins={nbins} * 4")
+        return kernel, shared
+
+    def _launch(self, prep: Any, f_d: Any, tables: Any, opts: RunOptions, power_d: Any,
+                kernel: Any, shared: int, *extra: Any) -> None:
+        d = prep.dev
+        n, nf = int(d["thi"].size), int(f_d.size)
+        nb_d, widths_d, offsets_d, profile_d = tables
+        kernel(
+            (min(nf, 2048),), (_k._THREADS,),
+            (d["thi"], d["tlo"], d["wx"], d["w"], np.int32(n), np.int32(nf), f_d,
+             nb_d, widths_d, offsets_d, profile_d,
+             np.int32(min(opts.min_points, n + 1)), power_d, np.float32(opts.sign), *extra),
+            shared_mem=shared)
+
+    def launch(self, prep: Any, f_d: Any, spec: DurationSpec, opts: RunOptions,
+               power_d: Any) -> None:
+        """Queue the search of the device frequencies ``f_d`` into ``power_d``."""
+        kernel, shared = self._kernel(spec, False)
+        self._launch(prep, f_d, _widths_on_device(spec, opts.dlogq), opts, power_d, kernel,
+                     shared)
+
     def run(self, prep: Any, freqs: Array, spec: DurationSpec, opts: RunOptions) -> RunOutput:
         import cupy as cp
 
-        nbins = spec.max_nbins
-        d = prep.dev
-        n = int(d["thi"].size)
         tables = _widths_on_device(spec, opts.dlogq)
-        shared = (3 * nbins + 8) * 4  # float32: ybin + rbin + cbin [nb] + warp_max[8]
-        kernel = _k._fast_single_kernel_for(shared)
-        _check_shared(shared, kernel, "eebls_gpu_fast", f"(3 * nbins={nbins} + 8) * 4")
+        kernel, shared = self._kernel(spec, False)
         coarse = _coarse_active(freqs.size, opts.coarse_factor)
 
         def evaluate(i: npt.NDArray[np.intp]) -> Array:
             f_d = cp.asarray(freqs[i] if coarse else freqs, dtype=cp.float64)
-            nf = int(f_d.size)
             nb_d, widths_d, offsets_d, profile_d = tables
             if coarse:  # a subset of the frequencies: slice the per-frequency arrays
                 i_d = cp.asarray(i)
                 nb_d, profile_d = nb_d[i_d], profile_d[i_d]
-            power_d = cp.empty(nf, dtype=cp.float64)
-            kernel(
-                (min(nf, 2048),), (_k._THREADS,),
-                (d["thi"], d["tlo"], d["wx"], d["w"], np.int32(n), np.int32(nf), f_d,
-                 nb_d, widths_d, offsets_d, profile_d,
-                 np.int32(min(opts.min_points, n + 1)), power_d, np.float32(opts.sign)),
-                shared_mem=shared)
+            power_d = cp.empty(int(f_d.size), dtype=cp.float64)
+            self._launch(prep, f_d, (nb_d, widths_d, offsets_d, profile_d), opts, power_d,
+                         kernel, shared)
             return cp.asnumpy(power_d)
 
         power, evaluated = _coarse_eval(evaluate, freqs, opts.coarse_factor, opts.n_refine)
         return RunOutput(power, evaluated=evaluated)
+
+    def windows(self, prep: Any, freqs: Array, spec: DurationSpec,
+                opts: RunOptions) -> Windows:
+        import cupy as cp
+
+        kernel, shared = self._kernel(spec, True)
+        nf = freqs.size
+        power_d = cp.empty(nf, dtype=cp.float64)
+        arg_d = cp.empty((nf, 2), dtype=cp.int32)
+        sums_d = cp.empty((nf, 1, 3), dtype=cp.float32)
+        self._launch(prep, cp.asarray(freqs, dtype=cp.float64),
+                     _widths_on_device(spec, opts.dlogq), opts, power_d, kernel, shared,
+                     arg_d, sums_d)
+        arg = cp.asnumpy(arg_d)
+        return (cp.asnumpy(power_d), arg[:, 0], arg[:, 1],
+                cp.asnumpy(sums_d).astype(np.float64))
 
     def refine(self, prep: Any, freq: float, spec: DurationSpec, opts: RunOptions) -> BestFit:
         h = prep.host
@@ -367,6 +403,8 @@ class FastGpuMulti(_GpuBase):
                         w=cp.asarray(w_all, dtype=cp.float32),
                         band=cp.asarray(band_all, dtype=cp.int32),
                         bw=cp.asarray(w_totals, dtype=cp.float64))
+        prep.flux_scale, prep.t_offset = f_scale, t_offset
+        prep.band_n = np.bincount(band_all, minlength=n_bands)  # type: ignore[attr-defined]
         return prep
 
     def check_frequencies(self, prep: Prepared, freqs: Array, opts: RunOptions) -> None:
@@ -374,23 +412,48 @@ class FastGpuMulti(_GpuBase):
         p: Any = prep
         _k._check_fast_float32(p.host["t_c"], freqs, self.fname)
 
+    def _kernel(self, prep: Any, spec: DurationSpec, with_k: bool,
+                with_arg: bool) -> tuple[Any, int]:
+        nbins, n_bands = spec.max_nbins, prep.n_bands
+        # float32: ybin + rbin + cbin (per band) + warp_max[8] (+ int warp_k/warp_arg)
+        n_extra = 24 if with_arg else (16 if with_k else 8)
+        shared = (3 * n_bands * nbins + n_extra) * 4
+        kernel = _k._fast_multi_kernel_for(n_bands, with_k, shared, with_arg)
+        _check_shared(shared, kernel, "multiband_eebls_gpu_fast",
+                      f"(3 * n_bands={n_bands} * nbins={nbins} + {n_extra}) * 4")
+        return kernel, shared
+
+    def _launch(self, prep: Any, f_d: Any, tables: Any, opts: RunOptions, power_d: Any,
+                k_d: Any, kernel: Any, shared: int, *extra: Any) -> None:
+        d = prep.dev
+        n, nf = int(d["thi"].size), int(f_d.size)
+        nb_d, widths_d, offsets_d, profile_d = tables
+        kernel(
+            (min(nf, 2048),), (_k._THREADS,),
+            (d["thi"], d["tlo"], d["wx"], d["w"], d["band"], d["bw"], np.int32(n),
+             np.int32(prep.n_bands), np.int32(nf), f_d, nb_d, widths_d, offsets_d,
+             profile_d, np.int32(min(opts.min_points, n + 1)), power_d, k_d,
+             np.float32(opts.sign), *extra),
+            shared_mem=shared)
+
+    def launch(self, prep: Any, f_d: Any, spec: DurationSpec, opts: RunOptions,
+               power_d: Any) -> None:
+        """Queue the search of the device frequencies ``f_d`` into ``power_d``."""
+        import cupy as cp
+
+        kernel, shared = self._kernel(prep, spec, False, False)
+        self._launch(prep, f_d, _widths_on_device(spec, opts.dlogq), opts, power_d,
+                     cp.zeros(1, dtype=cp.int32), kernel, shared)
+
     def run(self, prep: Any, freqs: Array, spec: DurationSpec, opts: RunOptions) -> RunOutput:
         import cupy as cp
 
-        nbins = spec.max_nbins
-        d, n_bands = prep.dev, prep.n_bands
         # n_bands_used is undefined at interpolated frequencies; it is still available when
         # the grid is too short for the coarse search to skip any frequency.
         coarse = _coarse_active(freqs.size, opts.coarse_factor)
         with_k = opts.compute_n_bands_used and not coarse
-        n = int(d["thi"].size)
         tables = _widths_on_device(spec, opts.dlogq)
-        # float32: ybin + rbin + cbin (per band) + warp_max[8] (+ int warp_k[8])
-        n_extra = 16 if with_k else 8
-        shared = (3 * n_bands * nbins + n_extra) * 4
-        kernel = _k._fast_multi_kernel_for(n_bands, with_k, shared)
-        _check_shared(shared, kernel, "multiband_eebls_gpu_fast",
-                      f"(3 * n_bands={n_bands} * nbins={nbins} + {n_extra}) * 4")
+        kernel, shared = self._kernel(prep, spec, with_k, False)
         k_out: list[npt.NDArray[np.int32]] = []
 
         def evaluate(i: npt.NDArray[np.intp]) -> Array:
@@ -403,13 +466,8 @@ class FastGpuMulti(_GpuBase):
             power_d = cp.empty(nf, dtype=cp.float64)
             # k output; a 1-element placeholder when the kernel is compiled without WITH_K
             k_d = cp.zeros(nf if with_k else 1, dtype=cp.int32)
-            kernel(
-                (min(nf, 2048),), (_k._THREADS,),
-                (d["thi"], d["tlo"], d["wx"], d["w"], d["band"], d["bw"], np.int32(n),
-                 np.int32(n_bands), np.int32(nf), f_d, nb_d, widths_d, offsets_d, profile_d,
-                 np.int32(min(opts.min_points, n + 1)), power_d, k_d,
-                 np.float32(opts.sign)),
-                shared_mem=shared)
+            self._launch(prep, f_d, (nb_d, widths_d, offsets_d, profile_d), opts, power_d,
+                         k_d, kernel, shared)
             if with_k:
                 k_out.append(cp.asnumpy(k_d))
             return cp.asnumpy(power_d)
@@ -418,6 +476,22 @@ class FastGpuMulti(_GpuBase):
         # (a full evaluation, i.e. no coarse search, is one call over the whole grid)
         return RunOutput(power, None, k_out[0].astype(np.int64) if with_k else None,
                          evaluated)
+
+    def windows(self, prep: Any, freqs: Array, spec: DurationSpec,
+                opts: RunOptions) -> Windows:
+        import cupy as cp
+
+        kernel, shared = self._kernel(prep, spec, False, True)
+        nf = freqs.size
+        power_d = cp.empty(nf, dtype=cp.float64)
+        arg_d = cp.empty((nf, 2), dtype=cp.int32)
+        sums_d = cp.empty((nf, prep.n_bands, 3), dtype=cp.float32)
+        self._launch(prep, cp.asarray(freqs, dtype=cp.float64),
+                     _widths_on_device(spec, opts.dlogq), opts, power_d,
+                     cp.zeros(1, dtype=cp.int32), kernel, shared, arg_d, sums_d)
+        arg = cp.asnumpy(arg_d)
+        return (cp.asnumpy(power_d), arg[:, 0], arg[:, 1],
+                cp.asnumpy(sums_d).astype(np.float64))
 
     def refine(self, prep: Any, freq: float, spec: DurationSpec, opts: RunOptions) -> BestFit:
         h = prep.host

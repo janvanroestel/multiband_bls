@@ -26,6 +26,7 @@ from ..engine import (
     Prepared,
     RunOptions,
     RunOutput,
+    Windows,
 )
 
 Array = npt.NDArray[np.float64]
@@ -43,6 +44,7 @@ class SinglePrep(Prepared):
         self.chi2_flat = yy * weight_total  # weight_total = sum(1 / dy**2)
         self.t, self.wx, self.w_hat, self.t_offset = t, wx, w_hat, t_offset
         self.t_raw = t_raw  # uncentred times: the phase-precision check is on these
+        self.band_n = np.array([t.shape[0]])
 
 
 class MultiPrep(Prepared):
@@ -56,6 +58,7 @@ class MultiPrep(Prepared):
         self.t, self.wx, self.w, self.band = t, wx, w, band
         self.band_w, self.t_offset = band_w, t_offset
         self.n_bands = len(labels)
+        self.band_n = np.bincount(band, minlength=len(labels))
 
 
 def prepare_single(data: tuple[Array, Array, Array], center: bool) -> SinglePrep:
@@ -120,19 +123,31 @@ class FastSingle(_CpuBase):
         return prepare_single(data, center=True)
 
     def run(self, prep: Any, freqs: Array, spec: DurationSpec, opts: RunOptions) -> RunOutput:
-        assert spec.nbins is not None
+        nbins = spec.nbins
+        assert nbins is not None
         widths, offsets, profile = spec.width_table(opts.dlogq)
         mp = min(opts.min_points, prep.t.shape[0] + 1)
 
         def kernel(i: npt.NDArray[np.intp]) -> Array:
             return _fast.eebls_fast_grid(prep.t, prep.wx, prep.w_hat,
                                          np.ascontiguousarray(freqs[i]),
-                                         np.ascontiguousarray(spec.nbins[i]), widths, offsets,
+                                         np.ascontiguousarray(nbins[i]), widths, offsets,
                                          np.ascontiguousarray(profile[i]), mp, opts.sign)
 
         power, evaluated = _coarse_eval(lambda i: _threaded_grid(kernel, i, opts.n_threads),
                                         freqs, opts.coarse_factor, opts.n_refine)
         return RunOutput(power, evaluated=evaluated)
+
+    def windows(self, prep: Any, freqs: Array, spec: DurationSpec,
+                opts: RunOptions) -> Windows:
+        widths, offsets, profile = spec.width_table(opts.dlogq)
+        band = np.zeros(prep.t.shape[0], dtype=np.int32)
+        one = np.ones(1)
+        assert spec.nbins is not None
+        return _fast.fast_windows(  # type: ignore[no-any-return]
+            prep.t, prep.wx, prep.w_hat, band, 1, np.ascontiguousarray(freqs),
+            np.array(spec.nbins), np.array(widths), np.array(offsets), np.array(profile),
+            min(opts.min_points, prep.t.shape[0] + 1), one, one, opts.sign, False)
 
     def refine(self, prep: Any, freq: float, spec: DurationSpec, opts: RunOptions) -> BestFit:
         _, _, t0, dur, depth, sr = _eebls.eebls_grid(
@@ -177,24 +192,35 @@ class FastMulti(_CpuBase):
     def prepare(self, data: Any, rescale_errors: bool = False) -> MultiPrep:
         prep = prepare_multi(data, rescale_errors, center=True)
         prep.band32 = np.ascontiguousarray(prep.band, dtype=np.int32)  # type: ignore[attr-defined]
-        prep.band_n = np.bincount(prep.band32, minlength=prep.n_bands).astype(np.float64)  # type: ignore[attr-defined]
+        prep.band_n_float = prep.band_n.astype(np.float64)  # type: ignore[attr-defined]
         return prep
 
     def run(self, prep: Any, freqs: Array, spec: DurationSpec, opts: RunOptions) -> RunOutput:
-        assert spec.nbins is not None
+        nbins = spec.nbins
+        assert nbins is not None
         widths, offsets, profile = spec.width_table(opts.dlogq)
         mp = min(opts.min_points, prep.t.shape[0] + 1)
 
         def kernel(i: npt.NDArray[np.intp]) -> Array:
             return _fast.meebls_fast_grid(prep.t, prep.wx, prep.w, prep.band32, prep.n_bands,
                                           np.ascontiguousarray(freqs[i]),
-                                          np.ascontiguousarray(spec.nbins[i]), widths, offsets,
+                                          np.ascontiguousarray(nbins[i]), widths, offsets,
                                           np.ascontiguousarray(profile[i]), mp, prep.band_w,
-                                          prep.band_n, opts.sign)
+                                          prep.band_n_float, opts.sign)
 
         power, evaluated = _coarse_eval(lambda i: _threaded_grid(kernel, i, opts.n_threads),
                                         freqs, opts.coarse_factor, opts.n_refine)
         return RunOutput(power, evaluated=evaluated)
+
+    def windows(self, prep: Any, freqs: Array, spec: DurationSpec,
+                opts: RunOptions) -> Windows:
+        widths, offsets, profile = spec.width_table(opts.dlogq)
+        assert spec.nbins is not None
+        return _fast.fast_windows(  # type: ignore[no-any-return]
+            prep.t, prep.wx, prep.w, prep.band32, prep.n_bands, np.ascontiguousarray(freqs),
+            np.array(spec.nbins), np.array(widths), np.array(offsets), np.array(profile),
+            min(opts.min_points, prep.t.shape[0] + 1), prep.band_w, prep.band_n_float,
+            opts.sign, True)
 
     def refine(self, prep: Any, freq: float, spec: DurationSpec, opts: RunOptions) -> BestFit:
         _, _, t0, dur, depths, sr, _ = _meebls.meebls_grid(

@@ -96,9 +96,9 @@ class DurationSpec:
                    np.full(size, kmi, np.int32), np.full(size, kma, np.int32))
 
     def take(self, index: Any) -> DurationSpec:
-        """The entries at ``index`` (an index array or slice)."""
+        """A writable copy of the entries at ``index`` (an index array or slice)."""
         def pick(a: Any) -> Any:
-            return None if a is None else np.ascontiguousarray(a[index])
+            return None if a is None else np.array(a[index])
         return DurationSpec(pick(self.q_min), pick(self.q_max), pick(self.widened),
                             pick(self.nbins), pick(self.kmi), pick(self.kma))
 
@@ -174,8 +174,15 @@ class Prepared:
         # total flat-model chi^2 (scale-free); differs from denom only for one band, whose
         # weights are normalised
         self.chi2_flat = denom
+        self.flux_scale = 1.0  # units of the preprocessed y (window sums are in these)
+        self.t_offset = 0.0  # time subtracted before folding (the fast methods' median)
         self.labels = labels
         self.band_chi2_red = band_chi2_red
+
+
+#: ``(power, start_bin, width_bins, sums[freq, band, (count, sum wx, sum w)])`` of the best
+#: window at each of a few frequencies (fast methods; raw statistic, preprocessed units).
+Windows = tuple[Array, "npt.NDArray[np.int32]", "npt.NDArray[np.int32]", Array]
 
 
 class Implementation(ABC):

@@ -19,6 +19,7 @@ from .backends import get_implementation
 from .config import Backend, Method, SearchConfig
 from .engine import CapabilityError, DurationSpec, RunOptions, execute
 from .grids import build_frequency_grid
+from .plan import SearchPlan
 from .result import BLSResult, SearchOptions
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,7 @@ def bls(
     coarse_factor: int = 1,
     n_refine: int = 20,
     compute_n_bands_used: bool = True,
+    plan: SearchPlan | None = None,
 ) -> BLSResult:
     """Box-fitting least-squares search over one band or several.
 
@@ -149,6 +151,17 @@ def bls(
     BLSResult
         With ``method``, ``backend`` and the searched duration ranges filled in.
     """
+    if plan is not None:
+        clash = {"frequencies": frequencies is not None, "p_min": p_min is not None,
+                 "p_max": p_max is not None, "config": config is not None,
+                 "method": method not in (None, "fast"),
+                 "backend": backend not in (None, plan.backend),
+                 "coarse_factor": coarse_factor != 1,
+                 "dlogq": dlogq not in (0.3, plan.dlogq)}
+        if any(clash.values()):
+            raise ValueError("bls(plan=...) takes these from the plan; do not pass "
+                             f"{[k for k, v in clash.items() if v]}.")
+        return _search_plan(data, plan, rescale_errors, n_threads, compute_n_bands_used)
     cfg = SearchConfig() if config is None else config
     snap = data if isinstance(data, PreparedData) else None
     if snap is not None:
@@ -230,6 +243,31 @@ def bls(
             logger.info("bls(backend='auto'): GPU cannot run this search (%s); using the CPU.",
                         exc)
     return run("cpu", reason)
+
+
+def _search_plan(data: Any, plan: SearchPlan, rescale_errors: bool, n_threads: int,
+                 compute_n_bands_used: bool) -> BLSResult:
+    """``bls(data, plan=plan)``."""
+    snap = data if isinstance(data, PreparedData) else None
+    if snap is not None:
+        if (snap.method, snap.backend) != ("fast", plan.backend):
+            raise ValueError(f"a plan needs data prepared with method='fast', "
+                             f"backend={plan.backend!r}.")
+        if rescale_errors and not snap.rescale_errors:
+            raise ValueError("rescale_errors was not applied in bls_prepare().")
+        multiband, rescale_errors = snap.multiband, snap.rescale_errors
+    else:
+        multiband = _is_multiband(data)
+    if rescale_errors and not multiband:
+        raise ValueError("rescale_errors applies to multiband data (a mapping of bands) only.")
+    impl = get_implementation("fast", plan.backend, multiband)
+    prep = snap._state if snap is not None else impl.prepare(  # type: ignore[attr-defined]
+        data, rescale_errors)
+    plan.check_baseline(snap.times if snap is not None else _all_times(data, multiband))
+    opts = plan.options(n_threads=_check_n_threads(n_threads, "bls"),
+                        compute_n_bands_used=compute_n_bands_used)
+    info = SearchOptions(rescale_errors=rescale_errors, requested_backend=plan.backend)
+    return execute(impl, prep, plan.frequencies.copy(), plan.spec, opts, info)
 
 
 def _gpu_ready() -> bool:

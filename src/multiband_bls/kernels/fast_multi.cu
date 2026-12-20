@@ -24,6 +24,9 @@ __device__ __forceinline__ void eval_window(
 #ifdef WITH_K
     , int& best_k
 #endif
+#ifdef WITH_ARG
+    , int& best_i, int& best_w
+#endif
     )
 {
     const int ww = __ldg(&widths[wi]);
@@ -62,7 +65,10 @@ __device__ __forceinline__ void eval_window(
         sr2 += bw[b] * sy * sy / denom; kk++;
     }
     if (cnt_tot < min_cnt) return;
-#ifdef WITH_K
+#ifdef WITH_ARG
+    (void)kk;
+    if (sr2 > best2) { best2 = sr2; best_i = i1; best_w = ww; }
+#elif defined(WITH_K)
     if (sr2 > best2) { best2 = sr2; best_k = kk; }
 #else
     (void)kk;
@@ -73,7 +79,10 @@ __device__ __forceinline__ void eval_window(
 // Below this many bins the sweep distributes (start, width) pairs over threads
 // (measured crossover ~200-256 bins on an RTX 3050 Ti; flat wins 1.05-1.5x below).
 #define FLAT_NB 224
-#ifdef WITH_K
+#ifdef WITH_ARG
+#define EVAL(i1_, wi_) eval_window(sh, widths, bw, i1_, wi_, nb, tot, n_bands, \
+                                   min_cnt, sg, best2, best_i, best_w)
+#elif defined(WITH_K)
 #define EVAL(i1_, wi_) eval_window(sh, widths, bw, i1_, wi_, nb, tot, n_bands, \
                                    min_cnt, sg, best2, best_k)
 #else
@@ -98,7 +107,11 @@ void meebls_fast_kernel(
     const double* __restrict__ freqs, const int* __restrict__ nbv,
     const int* __restrict__ widthsv, const int* __restrict__ offsets,
     const int* __restrict__ profile,
-    int min_points, double* power, int* kout, float sg)
+    int min_points, double* power, int* kout, float sg
+#ifdef WITH_ARG
+    , int* argout, float* sums   // (start, width); (count, sum wx, sum w) per band
+#endif
+    )
 {
 #ifdef NB
     const int n_bands = NB;                   // compile-time: unrolled loops, bw[] in regs
@@ -162,6 +175,10 @@ void meebls_fast_kernel(
 #ifdef WITH_K
         int best_k = 0;
 #endif
+#ifdef WITH_ARG
+        int best_i = -1, best_w = 0;
+        int* warp_arg = (int*)(warp_max + 8);     // 8 starts, then 8 widths
+#endif
         if (nb < FLAT_NB) {
             // Few starts: spread the (start, width) pairs over all threads
             // (p = wi * nb + i1, consecutive threads -> consecutive starts) so
@@ -180,7 +197,37 @@ void meebls_fast_kernel(
                 for (int wi = 0; wi < n_widths; wi++) EVAL(i1, wi);
         }
 
-#ifdef WITH_K
+#ifdef WITH_ARG
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffff, best2, offset);
+            const int oi = __shfl_down_sync(0xffffffff, best_i, offset);
+            const int ow = __shfl_down_sync(0xffffffff, best_w, offset);
+            if (ov > best2) { best2 = ov; best_i = oi; best_w = ow; }
+        }
+        if (lane == 0) { warp_max[warp] = best2; warp_arg[warp] = best_i; warp_arg[8 + warp] = best_w; }
+        __syncthreads();
+        if (tid == 0) {
+            int q0 = 0;
+            for (int q = 1; q < 8; q++) if (warp_max[q] > warp_max[q0]) q0 = q;
+            const int i1 = warp_arg[q0], ww = warp_arg[8 + q0];
+            power[f] = (double)warp_max[q0];
+            argout[2 * f] = i1;
+            argout[2 * f + 1] = ww;
+            for (int b = 0; b < n_bands; b++) {
+                float out[3] = {0.f, 0.f, 0.f};
+                if (i1 >= 0) {
+                    const int j2 = i1 + ww - 1;
+                    const float* arrs[3] = {sh + 2 * tot + b * nb, sh + b * nb, sh + tot + b * nb};
+                    for (int a = 0; a < 3; a++) {
+                        const float* arr = arrs[a];
+                        const float a0 = (i1 > 0) ? arr[i1 - 1] : 0.f;
+                        out[a] = (j2 < nb) ? arr[j2] - a0 : (arr[nb - 1] - a0) + arr[j2 - nb];
+                    }
+                }
+                for (int a = 0; a < 3; a++) sums[3 * (f * n_bands + b) + a] = out[a];
+            }
+        }
+#elif defined(WITH_K)
         for (int offset = 16; offset > 0; offset >>= 1) {
             float ov = __shfl_down_sync(0xffffffff, best2, offset);
             int ok = __shfl_down_sync(0xffffffff, best_k, offset);
