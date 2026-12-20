@@ -394,3 +394,21 @@ def test_float_float_folding_gives_the_float64_peaks(backend):
                                              backend=b), top_k=5) for b in ("cpu", backend)}
     np.testing.assert_allclose(out["gpu"].frequency, out["cpu"].frequency)
     np.testing.assert_allclose(out["gpu"].delta_chi2, out["cpu"].delta_chi2, rtol=1e-3)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("method", ["binned", "fast"])
+@pytest.mark.parametrize("multi", [False, True])
+def test_each_frequency_alone_equals_the_whole_grid(backend, method, multi):
+    """Per-frequency durations: no frequency depends on its neighbours (any order)."""
+    data = _stars(np.random.default_rng(30), n=1, multi=multi)[0]
+    freqs = np.array([2.9, 0.21, 0.6, 0.6, 1.7, 0.33, 3.1, 0.9])  # unsorted, one repeat
+    kw = {"method": method, "backend": backend, "config": CFG, "compute_n_bands_used": False}
+    whole = bls(data, freqs, **kw)
+    alone = [bls(data, np.array([f]), **kw) for f in freqs]
+    np.testing.assert_allclose(whole.power, [r.power[0] for r in alone], rtol=1e-5, atol=1e-7)
+    assert list(whole.nbins) == [r.nbins[0] for r in alone]
+    assert np.unique(whole.nbins).size > 3
+    if backend == "cpu" and method == "fast":
+        threaded = bls(data, freqs, n_threads=4, **kw)
+        np.testing.assert_array_equal(threaded.power, whole.power)

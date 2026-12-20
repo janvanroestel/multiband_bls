@@ -35,14 +35,6 @@ ax.plot(P, q_center_lo, "k--", lw=0.9, label=r"central transit, $\rho_{min}$")
 ax.plot(P, q_center_hi, "k:", lw=0.9, label=r"central transit, $\rho_{max}$")
 ax.axhline(prior.q_cap, color="C3", lw=1, label="q_cap")
 
-# segments: each searched with its own (q_min, q_max) box, a new one once q_lo or q_hi
-# has grown by q_step
-freqs = np.sort(f)
-for idx, spec in prior.segments(freqs, binned=False):
-    p0, p1 = 1.0 / freqs[idx].max(), 1.0 / freqs[idx].min()
-    ax.hlines([spec.q_min, spec.q_max], p0, p1, color="C1", lw=1.6)
-ax.plot([], [], color="C1", lw=1.6, label="searched $q_{min}$, $q_{max}$ per segment")
-
 ax.set_xscale("log")
 ax.set_yscale("log")
 ax.set_xlim(0.1, 100)

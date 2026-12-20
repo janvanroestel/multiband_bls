@@ -182,11 +182,9 @@ A fixed `(q_min, q_max)` search (grey) covers the same widths at every period; t
   falling as `P^(-2/3)` (for the prior shown, about 0.001 at P = 10 d and 0.0002 at 100 d), so the search resolves ever narrower
   boxes. A floor, e.g. `q_floor=0.005`, stops that where such transits are not detectable
   and coarsens the grid accordingly; it must not exceed `q_cap`.
-* `q_step` (default 1.05) sets how finely the grid is cut: a new segment, with its own
-  width range and bin count (orange), starts once `q_lo` or `q_hi` has grown by this factor.
-  Segments are cheap: on a 710k-frequency test, 1.02 (158 segments) ran as fast as 1.25
-  (14 segments), with the same noise floor and recovery.
-
+* Every trial frequency gets its own duration range and, for the binned methods, its own
+  bin count, straight from these formulas; `res.q_min`, `res.q_max` and `res.nbins` record
+  what was searched at each frequency.
 * `bins_per_qmin` (default 5) and `max_nbins` (default 500) set the automatic bin count of
   the binned methods.
 
@@ -203,9 +201,14 @@ res = bls((t, flux, dflux), p_min=0.1, p_max=16, method="fast",
 ```
 
 The grid then has a step that follows the minimum duration (uniform in `f^(1/3)`), 9-70x
-fewer points than a uniform grid resolving the same narrowest box. `res.segments` records
-the width range and bin count used on each stretch of the grid. `power` is maximised over
-a different width range in each segment, so its noise floor drifts slowly with frequency.
+fewer points than a uniform grid resolving the same narrowest box. `power` is maximised
+over a different width range at each frequency, so its noise floor drifts slowly with
+frequency.
+
+For a star of known density, `DensityPrior.from_rho_star(rho)` (solar units; or a
+`(lo, hi)` pair) gives the durations from 0.3 to 1.5 times the central transit, with 3
+bins across the shortest one. Set `sign="negative"` to search for dimmings only.
+`res.delta_chi2` (`= power * res.chi2_flat`) compares peaks of different stars.
 
 To search the same data repeatedly, `bls_prepare(data, method=..., backend=...)` validates,
 weights (and, on the GPU, uploads) it once from a read-only copy; pass the result to `bls`.
@@ -245,6 +248,37 @@ if gpu_available():
 > (`~ q_transit / baseline`). Use `df ≲ 0.5 · q_transit / baseline`; the helper
 > `build_frequency_grid` computes this automatically.
 
+## Searching many stars
+
+For thousands of sparse light curves (e.g. a transit search around stars of known
+density), build the grid and width tables once and reuse them (`method="fast"`, CPU or
+GPU):
+
+```python
+from multiband_bls import DensityPrior, SearchConfig, bls, bls_batch, bls_plan, group_by_density
+
+for rho_lo, rho_hi, idx in group_by_density(rho_star, step=1.1):   # solar densities
+    cfg = SearchConfig(density_prior=DensityPrior.from_rho_star((rho_lo, rho_hi)),
+                       sign="negative")
+    plan = bls_plan(baseline=2000.0, p_min=0.3, p_max=15.0, config=cfg,
+                    backend="gpu", oversample=2)
+    out = bls_batch([lightcurves[i] for i in idx], plan, top_k=30, n_intervals=3)
+    out.period, out.delta_chi2, out.duration, out.depth, out.t0, out.n_in  # (n_stars, top_k)
+
+res = bls(lightcurve, plan=plan)          # one star, full periodogram
+```
+
+* A plan covers light curves whose baseline is at most `baseline`. Its grid is fixed by
+  that value, not by each star.
+* `bls_batch` keeps up to `top_k` peaks per star, at least `peak_sep * q_lo / T` apart in
+  frequency. `n_intervals` shares them over equal intervals in log period, so that the
+  many short-period frequencies do not take every slot. `rank="normalised"` ranks by
+  `(sqrt(Δχ²) - median) / MAD`, computed locally, instead of by `Δχ²`.
+* Each peak carries its window: `start_bin`, `width_bins`, `nbins`, the number of points
+  in transit, the depth and the mid-transit time `t0`.
+* On a laptop GPU (RTX 3050 Ti), 600 points over 2000 d and 566,000 frequencies take
+  about 65 ms per star in a batch with 30 peaks, against 145 ms for a single `bls()` call.
+
 ## Public API
 
 ### Multiband
@@ -280,13 +314,16 @@ binned functions.
 | `bls(data, frequencies, method=, backend=, config=)` | `multiband_bls` | any search, one or several bands, CPU or GPU |
 | `bls_prepare(data, method=, backend=)` | `multiband_bls` | validate/weight/upload once for repeated `bls` calls |
 | `SearchConfig(q_min, q_max, nbins, min_points, sign, density_prior)` | `multiband_bls` | search settings shared by grid and search |
-| `DensityPrior(density_range, duration_range, q_cap, q_step, q_floor, bins_per_qmin, max_nbins)` | `multiband_bls` | period-dependent duration range and grid from a stellar-density range |
+| `DensityPrior(density_range, duration_range, q_cap, q_floor, bins_per_qmin, max_nbins)` | `multiband_bls` | period-dependent duration range and grid from a stellar-density range |
 
 ### Helpers
 
 | Name | Import | Purpose |
 |---|---|---|
 | `build_frequency_grid(t, p_min, p_max, q_min, ...)` | `multiband_bls` | build a properly spaced frequency grid |
+| `bls_plan(baseline=, p_min=, p_max=, config=, backend=)` | `multiband_bls` | reusable plan of a fast search |
+| `bls_batch(lightcurves, plan, top_k=, ...)` | `multiband_bls` | top-K peaks of many stars |
+| `group_by_density(rho_star, step=)` | `multiband_bls` | group stars that can share a plan |
 | `coadd_bands(bands)` | `multiband_bls` | merge a band dict into a single `(t, y, dy)` tuple |
 | `gpu_available()` | `multiband_bls` | returns `True` if a CUDA GPU is detected |
 | `BLSResult` | `multiband_bls` | result dataclass (see below) |
@@ -311,10 +348,13 @@ All entry points return an `BLSResult` dataclass:
 | `n_bands_used` | `ndarray[int64]` or `None` | multiband: bands contributing to each frequency's best window (0 = no window); `None` from `multiband_eebls_gpu_fast(..., compute_n_bands_used=False)` |
 | `band_chi2_red` | `ndarray` or `None` | multiband only: per-band flat-model χ²/dof of the input `dy` |
 | `method`, `backend` | `str` or `None` | the search that produced the result (e.g. `"fast"`, `"cpu"`) |
-| `segments` | `tuple[SegmentRecord, ...]` or `None` | frequency range, `q_min`/`q_max` and `nbins` searched in each segment |
+| `q_min`, `q_max` | `ndarray` or `None` | duty-cycle range searched at each frequency |
+| `nbins` | `ndarray[int32]` or `None` | binned and fast methods: phase bins at each frequency |
+| `widened` | `ndarray[bool]` or `None` | frequencies where an empty width range was widened |
+| `chi2_flat`, `delta_chi2` | `float`, `ndarray` | χ² of the constant model, and `power * chi2_flat` |
 | `options` | `SearchOptions` or `None` | resolved `sign`, `min_points`, `dlogq`, coarse settings, `rescale_errors`, requested backend and the reason for an automatic CPU fallback |
 | `evaluated` | `ndarray[bool]` or `None` | coarse-to-fine searches: which frequencies were evaluated (False = interpolated power); `None` = all |
-| `q_bounds(f)` | method | `(q_min, q_max)` searched at frequency `f`, from `segments` |
+| `q_bounds(f)` | method | `(q_min, q_max)` searched at the trial frequency nearest to `f` |
 | `has_solution` | `bool` (property) | `best_power > 0`; says nothing about significance. If False the `best_*` fields refer to the first trial frequency |
 
 ## GPU backend
