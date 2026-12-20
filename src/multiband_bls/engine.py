@@ -117,13 +117,16 @@ class DurationSpec:
         if key not in self.cache:
             assert self.kmi is not None and self.kma is not None
             packed = (self.kmi.astype(np.int64) << 32) | self.kma.astype(np.int64)
-            pairs, inverse = np.unique(packed, return_inverse=True)
+            # neighbouring frequencies share (kmi, kma): sort only the runs, not every entry
+            starts = np.concatenate(([0], np.flatnonzero(np.diff(packed)) + 1))
+            pairs, run_profile = np.unique(packed[starts], return_inverse=True)
+            inverse = np.repeat(run_profile.ravel(), np.diff(starts, append=packed.size))
             lists = [_log_widths(int(p >> 32), int(p & 0xFFFFFFFF), dlogq) for p in pairs]
             offsets = np.zeros(len(lists) + 1, dtype=np.int32)
             np.cumsum([w.size for w in lists], out=offsets[1:], dtype=np.int32)
             widths = (np.concatenate(lists) if lists else np.empty(0)).astype(np.int32)
             self.cache[key] = (np.ascontiguousarray(widths), offsets,
-                               np.ascontiguousarray(inverse.ravel(), dtype=np.int32))
+                               np.ascontiguousarray(inverse, dtype=np.int32))
         return self.cache[key]  # type: ignore[no-any-return]
 
 
