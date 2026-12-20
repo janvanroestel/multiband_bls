@@ -38,8 +38,9 @@ class SinglePrep(Prepared):
     """Validated single-band arrays; ``t`` is median-centred by ``t_offset``."""
 
     def __init__(self, t: Array, wx: Array, w_hat: Array, yy: float, t_offset: float,
-                 t_raw: Array) -> None:
+                 t_raw: Array, weight_total: float) -> None:
         super().__init__(denom=yy)
+        self.chi2_flat = yy * weight_total  # weight_total = sum(1 / dy**2)
         self.t, self.wx, self.w_hat, self.t_offset = t, wx, w_hat, t_offset
         self.t_raw = t_raw  # uncentred times: the phase-precision check is on these
 
@@ -62,7 +63,7 @@ def prepare_single(data: tuple[Array, Array, Array], center: bool) -> SinglePrep
     wx, w_hat, yy = _preprocess_single(y, dy)
     off = float(np.median(t)) if center else 0.0
     tc = np.ascontiguousarray(t - off if center else t, dtype=np.float64)
-    return SinglePrep(tc, wx, w_hat, yy, off, t)
+    return SinglePrep(tc, wx, w_hat, yy, off, t, float(np.sum(1.0 / dy ** 2)))
 
 
 def prepare_multi(data: Any, rescale_errors: bool, center: bool) -> MultiPrep:

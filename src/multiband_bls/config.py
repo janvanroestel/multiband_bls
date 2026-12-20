@@ -78,6 +78,27 @@ class DensityPrior:
         density_duration_bounds(np.array([1.0]), self.density_range, self.duration_range,
                                 self.q_cap, self.q_floor)  # validates the ranges
 
+    @classmethod
+    def from_rho_star(
+        cls,
+        rho_star: float | tuple[float, float],
+        s_lo: float = 0.3,
+        s_hi: float = 1.5,
+        q_cap: float = 0.25,
+        bins_per_qmin: float = 3.0,
+        max_nbins: int = 2048,
+    ) -> DensityPrior:
+        """Prior for a star (or ``(lo, hi)`` range of stars) of known mean density.
+
+        Searches ``s_lo .. s_hi`` times the central-transit duration of a host of density
+        ``rho_star`` (solar units), capped at ``q_cap``. The defaults (3 bins in the
+        shortest transit, up to 2048 bins) suit survey transit searches and differ from
+        the constructor's (5 and 500).
+        """
+        pair = rho_star if isinstance(rho_star, tuple) else (rho_star, rho_star)
+        return cls((float(pair[0]), float(pair[1])), (s_lo, s_hi), q_cap,
+                   bins_per_qmin=bins_per_qmin, max_nbins=max_nbins)
+
     def bounds(self, frequency: Array | float) -> tuple[Array, Array]:
         """``(q_lo, q_hi)`` at ``frequency`` (1/day)."""
         return density_duration_bounds(frequency, self.density_range, self.duration_range,

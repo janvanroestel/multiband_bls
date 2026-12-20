@@ -152,6 +152,7 @@ class BinnedGpuSingle(_GpuBase):
         _k._kernels()
         wx, w_hat, yy = _preprocess_single(y, dy)
         prep = _GpuPrep(yy)
+        prep.chi2_flat = yy * float(np.sum(1.0 / dy ** 2))
         prep.host.update(t_raw=t, wx=wx, w_hat=w_hat)
         prep.dev.update(t=cp.asarray(t, dtype=cp.float64), wx=cp.asarray(wx, dtype=cp.float64),
                         w=cp.asarray(w_hat, dtype=cp.float64))
@@ -266,11 +267,14 @@ class FastGpuSingle(_GpuBase):
         # lazily in refine(), once per search, as the legacy refit did.
         wx, w_hat, yy = _preprocess_single(np.asarray(y, dtype=np.float64) / f_scale,
                                            np.asarray(dy, dtype=np.float64) / f_scale)
+        # in the units preprocessing ran in, so that it matches the kernel's statistic
+        chi2_flat = yy * float(np.sum((f_scale / np.asarray(dy, dtype=np.float64)) ** 2))
         _check_fast_signal_range(wx, w_hat, self.fname)
         # Subtract the median so large JD values keep full precision in the two-float split.
         t_offset = float(np.median(t))
         t_hi, t_lo = _k._split_time(np.asarray(t, dtype=np.float64) - t_offset)
         prep = _GpuPrep(yy)
+        prep.chi2_flat = chi2_flat
         prep.host.update(t_raw=t, t_offset=t_offset, t_c=np.asarray(t, dtype=np.float64)
                          - t_offset, y=y, dy=dy)
         prep.dev.update(thi=cp.asarray(t_hi, dtype=cp.float32),

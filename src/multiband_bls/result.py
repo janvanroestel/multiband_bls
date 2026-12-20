@@ -4,6 +4,7 @@ from __future__ import annotations
 
 __all__ = ["BLSResult", "SearchOptions"]
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -83,6 +84,9 @@ class BLSResult:
     evaluated:
         Boolean array over :attr:`frequency`, or ``None`` when every frequency was
         evaluated. For a coarse-to-fine search the False entries hold interpolated power.
+    chi2_flat:
+        Total chi^2 of the flat (constant per band) model, so that
+        ``delta_chi2 = power * chi2_flat`` (with ``rescale_errors``, in rescaled errors).
     q_min, q_max, nbins, widened:
         Per frequency: the duty-cycle limits and bin count searched (``nbins`` is ``None``
         for the sparse search), and whether a range was widened so that a whole number of
@@ -108,6 +112,15 @@ class BLSResult:
     q_max: Array | None = None
     nbins: npt.NDArray[np.int32] | None = None
     widened: npt.NDArray[np.bool_] | None = None
+    chi2_flat: float = math.nan
+
+    @property
+    def delta_chi2(self) -> Array:
+        """``Delta chi^2`` of the best box at each frequency, ``power * chi2_flat``.
+
+        Comparable between light curves, unlike ``power``. NaN for hand-built results.
+        """
+        return self.power * self.chi2_flat
 
     def q_bounds(self, frequency: Array | float) -> tuple[Array, Array]:
         """``(q_min, q_max)`` the search used at ``frequency``.

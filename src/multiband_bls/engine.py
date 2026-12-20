@@ -171,6 +171,9 @@ class Prepared:
     def __init__(self, denom: float, labels: tuple[str, ...] | None = None,
                  band_chi2_red: Array | None = None) -> None:
         self.denom = denom  # flat-model chi^2 normalising the raw power
+        # total flat-model chi^2 (scale-free); differs from denom only for one band, whose
+        # weights are normalised
+        self.chi2_flat = denom
         self.labels = labels
         self.band_chi2_red = band_chi2_red
 
@@ -257,6 +260,7 @@ def execute(
         best_duration=float(dur),
         best_depth=depth,
         best_power=best_power,
+        chi2_flat=prep.chi2_flat,
         bands=prep.labels,
         n_bands_used=n_used,
         # a copy: the result must not alias state a later search re-reads
