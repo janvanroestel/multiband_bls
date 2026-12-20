@@ -40,7 +40,7 @@ from ._common import (  # noqa: F401  (_grid_params/_log_widths: used by tests a
 from ._prep import auto_nbins
 from ._validate import _check_sign, _validate_search_params
 from .api import _search
-from .engine import CapabilityError, RunOptions, SegmentSpec
+from .engine import CapabilityError, RunOptions
 from .result import BLSResult
 
 logger = logging.getLogger(__name__)
@@ -118,7 +118,7 @@ _FAST_BOX_SINGLE_SRC = _FAST_HELPERS + _source("fast_single.cu")
 _FAST_BOX_MULTI_SRC = _FAST_HELPERS + _source("fast_multi.cu")
 
 _single_kernel: Any = None
-_fast_single_kernel: Any = None
+_fast_single_kernels: dict[int, Any] = {}  # per launch-bounds block hint
 # Multiband kernels are specialised on the band count (-DNB) so the per-band loops
 # unroll; one compiled kernel per (n_bands, with_k), built on first use.
 _multi_kernels: dict[int, Any] = {}
@@ -149,7 +149,7 @@ def _opt_in_smem(kernel: Any) -> Any:
 
 
 def _kernels() -> None:
-    global _single_kernel, _fast_single_kernel, _max_smem, _smem_per_sm
+    global _single_kernel, _max_smem, _smem_per_sm
     if _single_kernel is None:
         import cupy as cp
 
@@ -157,10 +157,21 @@ def _kernels() -> None:
         _max_smem = attrs["MaxSharedMemoryPerBlockOptin"]
         _smem_per_sm = attrs["MaxSharedMemoryPerMultiprocessor"]
         _single_kernel = _opt_in_smem(cp.RawKernel(_SINGLE_SRC, "eebls_kernel"))
-        _fast_single_kernel = _opt_in_smem(
-            cp.RawKernel(_FAST_BOX_SINGLE_SRC, "eebls_fast_kernel")
-        )
     # the multiband kernels are built per band count by the *_multi_kernel getters
+
+
+def _fast_single_kernel_for(shared: int) -> Any:
+    """Fast single-band kernel with the launch-bounds block hint for ``shared`` bytes."""
+    _kernels()
+    minb = _min_blocks_hint(shared)
+    k = _fast_single_kernels.get(minb)
+    if k is None:
+        import cupy as cp
+
+        k = _opt_in_smem(cp.RawKernel(_FAST_BOX_SINGLE_SRC, "eebls_fast_kernel",
+                                      options=(f"-DMINB={minb}",)))
+        _fast_single_kernels[minb] = k
+    return k
 
 
 def _multi_kernel_for(n_bands: int) -> Any:
@@ -260,7 +271,7 @@ def eebls_gpu(
     if nbins is None:
         nbins = auto_nbins(q_min)
     return _search("binned", False, (t, y, dy), freqs_np,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign), backend="gpu")
 
 
@@ -314,7 +325,7 @@ def multiband_eebls_gpu(
     if nbins is None:
         nbins = auto_nbins(q_min)
     return _search("binned", True, bands, freqs_np,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign),
                    rescale_errors=rescale_errors, backend="gpu")
 
@@ -405,7 +416,7 @@ def eebls_gpu_fast(
     dlogq = _check_dlogq(dlogq, "eebls_gpu_fast")
     coarse_factor, n_refine = _check_coarse(coarse_factor, n_refine, "eebls_gpu_fast")
     return _search("fast", False, (t, y, dy), freqs_np,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign, dlogq=dlogq,
                               coarse_factor=coarse_factor, n_refine=n_refine),
                    backend="gpu")
@@ -499,7 +510,7 @@ def multiband_eebls_gpu_fast(
     coarse_factor, n_refine = _check_coarse(coarse_factor, n_refine,
                                             "multiband_eebls_gpu_fast")
     return _search("fast", True, bands, freqs_np,
-                   SegmentSpec(float(q_min), float(q_max), nbins),
+                   (float(q_min), float(q_max), nbins),
                    RunOptions(min_points=min_points, sign=sg, sign_name=sign, dlogq=dlogq,
                               coarse_factor=coarse_factor, n_refine=n_refine,
                               compute_n_bands_used=compute_n_bands_used),

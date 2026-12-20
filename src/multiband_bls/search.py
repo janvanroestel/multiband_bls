@@ -17,7 +17,7 @@ from ._prep import auto_nbins
 from ._validate import _check_sign, _validate_search_params
 from .backends import get_implementation
 from .config import Backend, Method, SearchConfig
-from .engine import CapabilityError, RunOptions, SegmentSpec, execute
+from .engine import CapabilityError, DurationSpec, RunOptions, execute
 from .grids import build_frequency_grid
 from .result import BLSResult, SearchOptions
 
@@ -147,7 +147,7 @@ def bls(
     Returns
     -------
     BLSResult
-        With ``method``, ``backend`` and the searched ``segments`` filled in.
+        With ``method``, ``backend`` and the searched duration ranges filled in.
     """
     cfg = SearchConfig() if config is None else config
     snap = data if isinstance(data, PreparedData) else None
@@ -206,10 +206,10 @@ def bls(
                       compute_n_bands_used=compute_n_bands_used)
 
     if prior is not None:
-        segments: list[Any] = prior.segments(freqs, binned=binned, nbins=nbins)
+        spec = prior.spec(freqs, binned=binned, nbins=nbins)
     else:
         nb = (auto_nbins(q_min) if nbins is None else nbins) if binned else None
-        segments = [(slice(None), SegmentSpec(q_min, q_max, nb))]
+        spec = DurationSpec.fixed(freqs.size, q_min, q_max, nb)
 
     def run(which: str, fallback: str | None = None) -> BLSResult:
         impl = get_implementation(method, which, multiband)
@@ -217,7 +217,7 @@ def bls(
             data, rescale_errors)
         info = SearchOptions(rescale_errors=rescale_errors, requested_backend=backend,
                              fallback=fallback)
-        return execute(impl, prep, freqs, segments, opts, info)
+        return execute(impl, prep, freqs, spec, opts, info)
 
     if backend != "auto":
         return run(backend)

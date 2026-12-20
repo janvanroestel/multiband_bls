@@ -95,8 +95,9 @@ void meebls_fast_kernel(
     const int* __restrict__ band,
     const double* __restrict__ band_w,
     int n, int n_bands_in, int nf,
-    const double* __restrict__ freqs, int nb,
-    const int* __restrict__ widths, int n_widths,
+    const double* __restrict__ freqs, const int* __restrict__ nbv,
+    const int* __restrict__ widthsv, const int* __restrict__ offsets,
+    const int* __restrict__ profile,
     int min_points, double* power, int* kout, float sg)
 {
 #ifdef NB
@@ -105,15 +106,9 @@ void meebls_fast_kernel(
     const int n_bands = n_bands_in;
 #endif
     extern __shared__ float sh[];             // ybin[b][nb], rbin[b][nb], cbin[b][nb]
-    float* warp_max = sh + 3 * n_bands * nb;  // 8 floats (one per warp)
-#ifdef WITH_K
-    int* warp_k = (int*)(warp_max + 8);       // 8 ints: bands used by warp_max
-#endif
-
     int tid  = threadIdx.x;
     int lane = tid & 31;
     int warp = tid >> 5;
-    int tot  = n_bands * nb;
     float min_cnt = (float)min_points - 0.5f;  // integer counts: cnt >= min_points
 
     // Load band weights into registers (avoids repeated global-mem reads in hot loop)
@@ -125,6 +120,15 @@ void meebls_fast_kernel(
         double fd = __ldg(&freqs[f]);
         float f_hi = (float)fd;
         float f_lo = (float)(fd - (double)f_hi);
+        const int nb = __ldg(&nbv[f]);
+        const int prof = __ldg(&profile[f]);
+        const int* widths = widthsv + __ldg(&offsets[prof]);
+        const int n_widths = __ldg(&offsets[prof + 1]) - __ldg(&offsets[prof]);
+        const int tot = n_bands * nb;
+        float* warp_max = sh + 3 * tot;           // 8 floats (one per warp)
+#ifdef WITH_K
+        int* warp_k = (int*)(warp_max + 8);       // 8 ints: bands used by warp_max
+#endif
 
         for (int b = tid; b < 3 * tot; b += blockDim.x) sh[b] = 0.f;
         __syncthreads();

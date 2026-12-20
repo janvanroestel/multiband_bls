@@ -23,8 +23,6 @@ from .._common import (
     _coarse_active,
     _coarse_eval,
     _flux_scale,
-    _grid_params,
-    _log_widths,
     _merge_bands,
     _preprocess_single,
     _scale_bands,
@@ -34,11 +32,11 @@ from .._validate import _validate_light_curve
 from ..engine import (
     BestFit,
     CapabilityError,
+    DurationSpec,
     Implementation,
     Prepared,
     RunOptions,
     RunOutput,
-    SegmentSpec,
 )
 
 logger = logging.getLogger(__name__)
@@ -108,6 +106,38 @@ class _GpuBase(Implementation):
         _k._check_int32_sizes(p.host["t_raw"].shape[0], freqs.size, self.fname)
 
 
+def _bins_on_device(spec: DurationSpec) -> tuple[Any, Any, Any]:
+    """``(nbins, kmi, kma)`` as device arrays, uploaded once per spec."""
+    if "bins_dev" not in spec.cache:
+        import cupy as cp
+
+        spec.cache["bins_dev"] = tuple(
+            cp.asarray(a, dtype=cp.int32) for a in (spec.nbins, spec.kmi, spec.kma))
+    return spec.cache["bins_dev"]  # type: ignore[no-any-return]
+
+
+def _widths_on_device(spec: DurationSpec, dlogq: float) -> tuple[Any, Any, Any, Any]:
+    """``(nbins, widths, offsets, profile)`` as device arrays, uploaded once per spec."""
+    key = ("widths_dev", float(dlogq))
+    if key not in spec.cache:
+        import cupy as cp
+
+        widths, offsets, profile = spec.width_table(dlogq)
+        spec.cache[key] = (_bins_on_device(spec)[0], cp.asarray(widths), cp.asarray(offsets),
+                           cp.asarray(profile))
+    return spec.cache[key]  # type: ignore[no-any-return]
+
+
+def _check_shared(shared: int, kernel: Any, name: str, detail: str) -> None:
+    """Raise :class:`CapabilityError` if ``shared`` bytes exceed the device's limit."""
+    smem_cap = kernel.max_dynamic_shared_size_bytes
+    if shared > smem_cap:
+        raise CapabilityError(
+            f"{name} needs {shared} B of dynamic shared memory ({detail}) but the device "
+            f"allows {smem_cap} B; reduce nbins or n_bands."
+        )
+
+
 # --------------------------------------------------------------------------- #
 # Exact (binned) kernels                                                       #
 # --------------------------------------------------------------------------- #
@@ -127,38 +157,31 @@ class BinnedGpuSingle(_GpuBase):
                         w=cp.asarray(w_hat, dtype=cp.float64))
         return prep
 
-    def run(self, prep: Any, freqs: Array, spec: SegmentSpec, opts: RunOptions) -> RunOutput:
+    def run(self, prep: Any, freqs: Array, spec: DurationSpec, opts: RunOptions) -> RunOutput:
         import cupy as cp
 
-        nbins = spec.nbins
-        assert nbins is not None
+        nbins = spec.max_nbins
         d = prep.dev
         f_d = cp.asarray(freqs, dtype=cp.float64)
         nf = int(f_d.size)
-        kmi, kma = _grid_params(nbins, spec.q_min, spec.q_max)
+        nb_d, kmi_d, kma_d = _bins_on_device(spec)
         shared = 3 * nbins * 8  # ybin/rbin/cbin (float64)
-        smem_cap = _k._single_kernel.max_dynamic_shared_size_bytes
-        if shared > smem_cap:
-            raise CapabilityError(
-                f"eebls_gpu needs {shared} B of dynamic shared memory "
-                f"(3 * nbins={nbins} * 8) but the device allows {smem_cap} B; "
-                f"reduce nbins."
-            )
+        _check_shared(shared, _k._single_kernel, "eebls_gpu", f"3 * nbins={nbins} * 8")
         power_d = cp.empty(nf, dtype=cp.float64)
         _k._single_kernel(
             (min(nf, 2048),), (_k._THREADS,),
             (d["t"], d["wx"], d["w"], np.int32(d["t"].size), np.int32(nf), f_d,
-             np.int32(nbins), np.int32(kmi), np.int32(kma),
+             nb_d, kmi_d, kma_d,
              np.int32(min(opts.min_points, d["t"].size + 1)), power_d,
              np.float64(opts.sign)),
             shared_mem=shared)
         return RunOutput(cp.asnumpy(power_d))
 
-    def refine(self, prep: Any, freq: float, spec: SegmentSpec, opts: RunOptions) -> BestFit:
+    def refine(self, prep: Any, freq: float, spec: DurationSpec, opts: RunOptions) -> BestFit:
         h = prep.host
         _, _, t0, dur, depth, sr = _eebls.eebls_grid(
             np.ascontiguousarray(h["t_raw"]), h["wx"], h["w_hat"], np.array([freq]),
-            spec.nbins, float(spec.q_min), float(spec.q_max), opts.min_points, opts.sign)
+            spec.nbins, spec.kmi, spec.kma, opts.min_points, opts.sign)
         return BestFit(freq, float(t0), float(dur), float(depth), float(sr))
 
 
@@ -185,40 +208,34 @@ class BinnedGpuMulti(_GpuBase):
             bn=cp.asarray(np.bincount(band, minlength=len(labels)), dtype=cp.int32))
         return prep
 
-    def run(self, prep: Any, freqs: Array, spec: SegmentSpec, opts: RunOptions) -> RunOutput:
+    def run(self, prep: Any, freqs: Array, spec: DurationSpec, opts: RunOptions) -> RunOutput:
         import cupy as cp
 
-        nbins = spec.nbins
-        assert nbins is not None
+        nbins = spec.max_nbins
         d, n_bands = prep.dev, prep.n_bands
         f_d = cp.asarray(freqs, dtype=cp.float64)
         nf = int(f_d.size)
         power_d = cp.empty(nf, dtype=cp.float64)
         k_d = cp.zeros(nf, dtype=cp.int32)
-        kmi, kma = _grid_params(nbins, spec.q_min, spec.q_max)
+        nb_d, kmi_d, kma_d = _bins_on_device(spec)
         multi_kernel = _k._multi_kernel_for(n_bands)
         shared = 3 * n_bands * nbins * 8
-        smem_cap = multi_kernel.max_dynamic_shared_size_bytes
-        if shared > smem_cap:
-            raise CapabilityError(
-                f"multiband_eebls_gpu needs {shared} B of dynamic shared memory "
-                f"(3 * n_bands={n_bands} * nbins={nbins} * 8) but the device allows "
-                f"{smem_cap} B; reduce nbins or n_bands."
-            )
+        _check_shared(shared, multi_kernel, "multiband_eebls_gpu",
+                      f"3 * n_bands={n_bands} * nbins={nbins} * 8")
         multi_kernel(
             (min(nf, 2048),), (_k._THREADS,),
             (d["t"], d["wx"], d["w"], d["band"], d["bw"], d["bn"], np.int32(d["t"].size),
-             np.int32(n_bands), np.int32(nf), f_d, np.int32(nbins), np.int32(kmi),
-             np.int32(kma), np.int32(min(opts.min_points, d["t"].size + 1)), power_d, k_d,
+             np.int32(n_bands), np.int32(nf), f_d, nb_d, kmi_d, kma_d,
+             np.int32(min(opts.min_points, d["t"].size + 1)), power_d, k_d,
              np.float64(opts.sign)),
             shared_mem=shared)
         return RunOutput(cp.asnumpy(power_d), None, cp.asnumpy(k_d).astype(np.int64))
 
-    def refine(self, prep: Any, freq: float, spec: SegmentSpec, opts: RunOptions) -> BestFit:
+    def refine(self, prep: Any, freq: float, spec: DurationSpec, opts: RunOptions) -> BestFit:
         h = prep.host
         _, _, t0, dur, depths, sr, _ = _meebls.meebls_grid(
             np.ascontiguousarray(h["t_raw"]), h["wx"], h["w"], h["band"], prep.n_bands,
-            np.array([freq]), spec.nbins, float(spec.q_min), float(spec.q_max),
+            np.array([freq]), spec.nbins, spec.kmi, spec.kma,
             opts.min_points, np.ascontiguousarray(h["band_w"]), opts.sign)
         return BestFit(freq, float(t0), float(dur), np.asarray(depths), float(sr))
 
@@ -267,36 +284,30 @@ class FastGpuSingle(_GpuBase):
         p: Any = prep
         _k._check_fast_float32(p.host["t_c"], freqs, self.fname)
 
-    def run(self, prep: Any, freqs: Array, spec: SegmentSpec, opts: RunOptions) -> RunOutput:
+    def run(self, prep: Any, freqs: Array, spec: DurationSpec, opts: RunOptions) -> RunOutput:
         import cupy as cp
 
-        nbins = spec.nbins
-        assert nbins is not None
+        nbins = spec.max_nbins
         d = prep.dev
         n = int(d["thi"].size)
-        kmi, kma = _grid_params(nbins, spec.q_min, spec.q_max)
-        widths_np = _log_widths(kmi, kma, opts.dlogq)
-        widths_d = cp.asarray(widths_np, dtype=cp.int32)
-        n_widths = int(widths_np.size)
-        logger.debug("eebls_gpu_fast: nb=%d kmi=%d kma=%d n_widths=%d (linear=%d)",
-                     nbins, kmi, kma, n_widths, kma - kmi + 1)
+        tables = _widths_on_device(spec, opts.dlogq)
         shared = (3 * nbins + 8) * 4  # float32: ybin + rbin + cbin [nb] + warp_max[8]
-        smem_cap = _k._fast_single_kernel.max_dynamic_shared_size_bytes
-        if shared > smem_cap:
-            raise CapabilityError(
-                f"eebls_gpu_fast needs {shared} B of dynamic shared memory "
-                f"((3 * nbins={nbins} + 8) * 4) but the device allows "
-                f"{smem_cap} B; reduce nbins."
-            )
+        kernel = _k._fast_single_kernel_for(shared)
+        _check_shared(shared, kernel, "eebls_gpu_fast", f"(3 * nbins={nbins} + 8) * 4")
+        coarse = _coarse_active(freqs.size, opts.coarse_factor)
 
-        def evaluate(f_np: Array) -> Array:
-            f_d = cp.asarray(f_np, dtype=cp.float64)
+        def evaluate(i: npt.NDArray[np.intp]) -> Array:
+            f_d = cp.asarray(freqs[i] if coarse else freqs, dtype=cp.float64)
             nf = int(f_d.size)
+            nb_d, widths_d, offsets_d, profile_d = tables
+            if coarse:  # a subset of the frequencies: slice the per-frequency arrays
+                i_d = cp.asarray(i)
+                nb_d, profile_d = nb_d[i_d], profile_d[i_d]
             power_d = cp.empty(nf, dtype=cp.float64)
-            _k._fast_single_kernel(
+            kernel(
                 (min(nf, 2048),), (_k._THREADS,),
                 (d["thi"], d["tlo"], d["wx"], d["w"], np.int32(n), np.int32(nf), f_d,
-                 np.int32(nbins), widths_d, np.int32(n_widths),
+                 nb_d, widths_d, offsets_d, profile_d,
                  np.int32(min(opts.min_points, n + 1)), power_d, np.float32(opts.sign)),
                 shared_mem=shared)
             return cp.asnumpy(power_d)
@@ -304,13 +315,13 @@ class FastGpuSingle(_GpuBase):
         power, evaluated = _coarse_eval(evaluate, freqs, opts.coarse_factor, opts.n_refine)
         return RunOutput(power, evaluated=evaluated)
 
-    def refine(self, prep: Any, freq: float, spec: SegmentSpec, opts: RunOptions) -> BestFit:
+    def refine(self, prep: Any, freq: float, spec: DurationSpec, opts: RunOptions) -> BestFit:
         h = prep.host
         if "wx" not in h:  # original units, once per search (the first, only refit)
             h["wx"], h["w_hat"], _ = _preprocess_single(h["y"], h["dy"])
         _, _, t0, dur, depth, sr = _eebls.eebls_grid(
             np.ascontiguousarray(h["t_c"]), h["wx"], h["w_hat"], np.array([freq]),
-            spec.nbins, float(spec.q_min), float(spec.q_max), opts.min_points, opts.sign)
+            spec.nbins, spec.kmi, spec.kma, opts.min_points, opts.sign)
         return BestFit(freq, _shift_epoch(t0, dur, freq, h["t_offset"]), float(dur),
                        float(depth), float(sr))
 
@@ -359,47 +370,40 @@ class FastGpuMulti(_GpuBase):
         p: Any = prep
         _k._check_fast_float32(p.host["t_c"], freqs, self.fname)
 
-    def run(self, prep: Any, freqs: Array, spec: SegmentSpec, opts: RunOptions) -> RunOutput:
+    def run(self, prep: Any, freqs: Array, spec: DurationSpec, opts: RunOptions) -> RunOutput:
         import cupy as cp
 
-        nbins = spec.nbins
-        assert nbins is not None
+        nbins = spec.max_nbins
         d, n_bands = prep.dev, prep.n_bands
         # n_bands_used is undefined at interpolated frequencies; it is still available when
         # the grid is too short for the coarse search to skip any frequency.
-        with_k = opts.compute_n_bands_used and not _coarse_active(freqs.size,
-                                                                  opts.coarse_factor)
+        coarse = _coarse_active(freqs.size, opts.coarse_factor)
+        with_k = opts.compute_n_bands_used and not coarse
         n = int(d["thi"].size)
-        kmi, kma = _grid_params(nbins, spec.q_min, spec.q_max)
-        widths_np = _log_widths(kmi, kma, opts.dlogq)
-        widths_d = cp.asarray(widths_np, dtype=cp.int32)
-        n_widths = int(widths_np.size)
-        logger.debug("multiband_eebls_gpu_fast: nb=%d kmi=%d kma=%d n_widths=%d (linear=%d)",
-                     nbins, kmi, kma, n_widths, kma - kmi + 1)
+        tables = _widths_on_device(spec, opts.dlogq)
         # float32: ybin + rbin + cbin (per band) + warp_max[8] (+ int warp_k[8])
         n_extra = 16 if with_k else 8
         shared = (3 * n_bands * nbins + n_extra) * 4
         kernel = _k._fast_multi_kernel_for(n_bands, with_k, shared)
-        smem_cap = kernel.max_dynamic_shared_size_bytes
-        if shared > smem_cap:
-            raise CapabilityError(
-                f"multiband_eebls_gpu_fast needs {shared} B of dynamic shared memory "
-                f"((3 * n_bands={n_bands} * nbins={nbins} + {n_extra}) * 4) but the "
-                f"device allows {smem_cap} B; reduce nbins or n_bands."
-            )
+        _check_shared(shared, kernel, "multiband_eebls_gpu_fast",
+                      f"(3 * n_bands={n_bands} * nbins={nbins} + {n_extra}) * 4")
         k_out: list[npt.NDArray[np.int32]] = []
 
-        def evaluate(f_np: Array) -> Array:
-            f_d = cp.asarray(f_np, dtype=cp.float64)
+        def evaluate(i: npt.NDArray[np.intp]) -> Array:
+            f_d = cp.asarray(freqs[i] if coarse else freqs, dtype=cp.float64)
             nf = int(f_d.size)
+            nb_d, widths_d, offsets_d, profile_d = tables
+            if coarse:  # a subset of the frequencies: slice the per-frequency arrays
+                i_d = cp.asarray(i)
+                nb_d, profile_d = nb_d[i_d], profile_d[i_d]
             power_d = cp.empty(nf, dtype=cp.float64)
             # k output; a 1-element placeholder when the kernel is compiled without WITH_K
             k_d = cp.zeros(nf if with_k else 1, dtype=cp.int32)
             kernel(
                 (min(nf, 2048),), (_k._THREADS,),
                 (d["thi"], d["tlo"], d["wx"], d["w"], d["band"], d["bw"], np.int32(n),
-                 np.int32(n_bands), np.int32(nf), f_d, np.int32(nbins), widths_d,
-                 np.int32(n_widths), np.int32(min(opts.min_points, n + 1)), power_d, k_d,
+                 np.int32(n_bands), np.int32(nf), f_d, nb_d, widths_d, offsets_d, profile_d,
+                 np.int32(min(opts.min_points, n + 1)), power_d, k_d,
                  np.float32(opts.sign)),
                 shared_mem=shared)
             if with_k:
@@ -411,13 +415,13 @@ class FastGpuMulti(_GpuBase):
         return RunOutput(power, None, k_out[0].astype(np.int64) if with_k else None,
                          evaluated)
 
-    def refine(self, prep: Any, freq: float, spec: SegmentSpec, opts: RunOptions) -> BestFit:
+    def refine(self, prep: Any, freq: float, spec: DurationSpec, opts: RunOptions) -> BestFit:
         h = prep.host
         if "wx" not in h:  # original units, once per search (the first, only refit)
             _, h["wx"], h["w"], h["band"], _, h["band_w"], _ = _merge_bands(h["bands"])
         _, _, t0, dur, depths, sr, _ = _meebls.meebls_grid(
             np.ascontiguousarray(h["t_c"]), h["wx"], h["w"], h["band"], prep.n_bands,
-            np.array([freq]), spec.nbins, float(spec.q_min), float(spec.q_max),
+            np.array([freq]), spec.nbins, spec.kmi, spec.kma,
             opts.min_points, np.ascontiguousarray(h["band_w"]), opts.sign)
         return BestFit(freq, _shift_epoch(t0, dur, freq, h["t_offset"]), float(dur),
                        np.asarray(depths), float(sr))

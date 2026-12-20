@@ -230,7 +230,9 @@ def test_cpu_fast_rejects_int32_phase_overflow_in_core():
     wx = np.zeros(3)
     w = np.full(3, 1.0 / 3.0)
     with pytest.raises(ValueError, match=r"2\*\*30"):
-        _fast.eebls_fast_grid(t, wx, w, np.array([5.0]), 50, np.array([2], dtype=np.int32), 1)
+        _fast.eebls_fast_grid(t, wx, w, np.array([5.0]), np.array([50], np.int32),
+                              np.array([2], np.int32), np.array([0, 1], np.int32),
+                              np.array([0], np.int32), 1)
 
 
 @pytest.mark.parametrize("bad", [0, -2, 1.5, True, "3"])

@@ -11,23 +11,22 @@
 //   ybin[nb], rbin[nb], cbin[nb]    3*nb   (bins, then their cumsums)
 //   warp_max[8]                     8
 // Total: (3*nb + 8) * 4 bytes  (~5.9 KB for nb=500)
-extern "C" __global__ __launch_bounds__(256, 6)
+#ifndef MINB
+#define MINB 6
+#endif
+extern "C" __global__ __launch_bounds__(256, MINB)
 void eebls_fast_kernel(
     const float* __restrict__ t_hi,
     const float* __restrict__ t_lo,
     const float* __restrict__ wx,
     const float* __restrict__ w,
     int n, int nf,
-    const double* __restrict__ freqs, int nb,
-    const int* __restrict__ widths, int n_widths,
+    const double* __restrict__ freqs, const int* __restrict__ nbv,
+    const int* __restrict__ widthsv, const int* __restrict__ offsets,
+    const int* __restrict__ profile,
     int min_points, double* power, float sg)
 {
     extern __shared__ float sh[];
-    float* ybin     = sh;
-    float* rbin     = sh + nb;
-    float* cbin     = sh + 2*nb;
-    float* warp_max = sh + 3*nb;  // 8 floats (one per warp, 256/32=8)
-
     int tid  = threadIdx.x;
     int lane = tid & 31;
     int warp = tid >> 5;
@@ -38,6 +37,14 @@ void eebls_fast_kernel(
         double fd = __ldg(&freqs[f]);
         float f_hi = (float)fd;
         float f_lo = (float)(fd - (double)f_hi);
+        const int nb = __ldg(&nbv[f]);
+        const int p = __ldg(&profile[f]);
+        const int* widths = widthsv + __ldg(&offsets[p]);
+        const int n_widths = __ldg(&offsets[p + 1]) - __ldg(&offsets[p]);
+        float* ybin     = sh;
+        float* rbin     = sh + nb;
+        float* cbin     = sh + 2*nb;
+        float* warp_max = sh + 3*nb;  // 8 floats (one per warp, 256/32=8)
 
         // Phase 1: clear bins
         for (int b = tid; b < 3 * nb; b += blockDim.x) sh[b] = 0.f;

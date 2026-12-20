@@ -93,29 +93,24 @@ cdef void _eebls_period(const double* t, const double* wx, const double* w,
 
 
 def eebls_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
-               double[::1] freqs, int nb, double qmin, double qmax,
-               int min_bin_points, double sign=0.0):
+               double[::1] freqs, cnp.int32_t[::1] nbins, cnp.int32_t[::1] kmi,
+               cnp.int32_t[::1] kma, int min_bin_points, double sign=0.0):
     """Scan a frequency grid; return ``(power, best_freq, t0, dur, depth, sr)``.
 
-    ``nb`` is the number of phase bins; ``qmin``/``qmax`` bound the fractional
-    transit duration (converted to a min/max number of bins).
+    ``nbins``, ``kmi``, ``kma`` hold, per frequency, the number of phase bins and the
+    narrowest/widest box in bins (``1 <= kmi <= kma <= nbins``, not checked here).
     """
     cdef Py_ssize_t nf = freqs.shape[0]
     cdef Py_ssize_t n = t.shape[0]
     cdef Py_ssize_t fi
 
-    cdef int kmi = <int>ceil(qmin * nb - 1e-9)
-    if kmi < 1:
-        kmi = 1
-    cdef int kma = <int>floor(qmax * nb + 1e-9)
-    if kma > nb:
-        kma = nb
+    cdef int nb_max = int(np.max(nbins)) if nf else 1
 
     cdef cnp.ndarray[double, ndim=1] power = np.zeros(nf, dtype=np.float64)
     cdef double[::1] pw = power
-    cdef double[::1] ybin = np.empty(nb, dtype=np.float64)
-    cdef double[::1] rbin = np.empty(nb, dtype=np.float64)
-    cdef cnp.int64_t[::1] cbin = np.empty(nb, dtype=np.int64)
+    cdef double[::1] ybin = np.empty(nb_max, dtype=np.float64)
+    cdef double[::1] rbin = np.empty(nb_max, dtype=np.float64)
+    cdef cnp.int64_t[::1] cbin = np.empty(nb_max, dtype=np.int64)
 
     cdef double out[4]
     cdef double period, f
@@ -126,8 +121,8 @@ def eebls_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
         f = freqs[fi]
         period = 1.0 / f
         with nogil:
-            _eebls_period(&t[0], &wx[0], &w_hat[0], n, period, nb,
-                          kmi, kma, min_bin_points, sign,
+            _eebls_period(&t[0], &wx[0], &w_hat[0], n, period, nbins[fi],
+                          kmi[fi], kma[fi], min_bin_points, sign,
                           &ybin[0], &rbin[0], &cbin[0], out)
         pw[fi] = out[0]
         if out[0] > best_sr:

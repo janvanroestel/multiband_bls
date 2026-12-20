@@ -57,13 +57,12 @@ def test_fast_options_pass_through():
 def test_result_records_provenance():
     res = bls(B, F, method="binned", backend="cpu", config=SearchConfig(q_min=0.02, q_max=0.1))
     assert (res.method, res.backend) == ("binned", "cpu")
-    assert res.segments is not None and len(res.segments) == 1
-    seg = res.segments[0]
-    assert (seg.q_min, seg.q_max, seg.n_freqs) == (0.02, 0.1, F.size)
-    assert seg.f_min == F.min() and seg.f_max == F.max() and seg.nbins == 250
+    np.testing.assert_array_equal(res.q_min, np.full(F.size, 0.02))
+    np.testing.assert_array_equal(res.q_max, np.full(F.size, 0.1))
+    np.testing.assert_array_equal(res.nbins, np.full(F.size, 250))
     assert res.has_solution
     sparse = bls(S, F, method="sparse", backend="cpu")
-    assert sparse.segments[0].nbins is None and sparse.segments[0].q_max == 0.15
+    assert sparse.nbins is None and np.all(sparse.q_max == 0.15)
 
 
 def test_has_solution_false_without_detection():
@@ -209,7 +208,7 @@ def test_multi_segment_search_preprocesses_and_refits_once(monkeypatch):
     cfg = SearchConfig(density_prior=DensityPrior((0.2, 5.0)))
     f = np.geomspace(0.5, 20.0, 600)
     res = bls(B, f, method="fast", backend="cpu", config=cfg)
-    assert len(res.segments) > 5
+    assert np.unique(res.nbins).size > 5
     assert calls == {"prepare": 1, "merge": 1, "refine": 1}
 
 
@@ -337,12 +336,12 @@ def test_options_and_fallback_are_recorded():
 def test_q_bounds_and_widening_metadata():
     cfg = SearchConfig(density_prior=DensityPrior((1.0, 1.0), (1.0, 1.0)))
     res = bls(S, np.array([1.0, 2.0, 5.0]), method="binned", backend="cpu", config=cfg)
-    assert any(seg.widened for seg in res.segments)
+    assert res.widened.any()
     lo, hi = res.q_bounds(res.frequency)
     assert np.all(np.isfinite(lo)) and np.all(hi >= lo)
-    assert np.isnan(res.q_bounds(1e-6)[0]).all()  # outside every segment
+    assert np.isnan(res.q_bounds(1e-6)[0]).all()  # outside the searched range
     fixed = bls(S, F, method="binned", backend="cpu", config=SearchConfig(q_min=0.02))
-    assert not fixed.segments[0].widened
+    assert not fixed.widened.any()
     np.testing.assert_array_equal(fixed.q_bounds(F)[0], 0.02)
 
 
@@ -388,13 +387,13 @@ def test_gpu_multi_segment_search_preprocesses_once(monkeypatch):
     cfg = SearchConfig(density_prior=DensityPrior((0.2, 5.0)))
     f = np.geomspace(0.5, 20.0, 600)
     res = bls(B, f, method="fast", backend="gpu", config=cfg)
-    assert len(res.segments) > 5
+    assert np.unique(res.nbins).size > 5
     # one scaled merge in prepare + one original-unit merge in the single refit: independent
-    # of the number of segments
+    # of how much the widths vary
     assert counts == {"merge": 2, "single": 0, "prepare": 1}
     counts.update(merge=0, single=0, prepare=0)
-    one = bls(B, f, method="fast", backend="gpu")  # a single-segment search
-    assert len(one.segments) == 1
+    one = bls(B, f, method="fast", backend="gpu")  # a fixed-q search
+    assert np.unique(one.nbins).size == 1
     assert counts == {"merge": 2, "single": 0, "prepare": 1}
     counts.update(merge=0, single=0, prepare=0)
     bls(S, f, method="fast", backend="gpu", config=cfg)
@@ -471,10 +470,10 @@ def test_legacy_sparse_positional_order_is_unchanged():
         assert positional[positional.index("frequencies") + 1:][:2] == ["q_max", "min_points"]
     # the fifth positional argument is q_max, as it always was
     pos = mb.sparse_bls(*S, F, 0.1)
-    assert pos.segments[0].q_max == 0.1 and pos.segments[0].q_min == 0.01
+    assert np.all(pos.q_max == 0.1) and np.all(pos.q_min == 0.01)
     np.testing.assert_array_equal(pos.power, mb.sparse_bls(*S, F, q_max=0.1).power)
     mpos = mb.multiband_sparse_bls(B, F, 0.1, 4)
-    assert (mpos.segments[0].q_max, mpos.options.min_points) == (0.1, 4)
+    assert (mpos.q_max[0], mpos.options.min_points) == (0.1, 4)
     with pytest.raises(TypeError):
         mb.sparse_bls(*S, F, 0.1, 3, "both", 0.02)  # q_min cannot be positional
 

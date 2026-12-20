@@ -9,7 +9,8 @@ void meebls_kernel(const double* __restrict__ t, const double* __restrict__ wx,
                    const int* __restrict__ band, const double* __restrict__ band_w,
                    const int* __restrict__ band_n,
                    int n, int n_bands_in, int nf,
-                   const double* __restrict__ freqs, int nb, int kmi, int kma,
+                   const double* __restrict__ freqs, const int* __restrict__ nbv,
+                   const int* __restrict__ kmiv, const int* __restrict__ kmav,
                    int min_points, double* power, int* kout, double sg) {
 #ifdef NB
     const int n_bands = NB;                  // compile-time: band loops unroll and the
@@ -17,11 +18,7 @@ void meebls_kernel(const double* __restrict__ t, const double* __restrict__ wx,
     const int n_bands = n_bands_in;
 #endif
     extern __shared__ double sh[];           // ybin/rbin/cbin each n_bands*nb
-    double* ybin = sh;
-    double* rbin = sh + n_bands * nb;
-    double* cbin = sh + 2 * n_bands * nb;
     int tid = threadIdx.x;
-    int tot = n_bands * nb;
     __shared__ double red[256];              // sized for _THREADS = 256
     __shared__ int red_k[256];               // bands used by red[] (n_bands_used)
 
@@ -32,6 +29,11 @@ void meebls_kernel(const double* __restrict__ t, const double* __restrict__ wx,
 
     for (int f = blockIdx.x; f < nf; f += gridDim.x) {
         double freq = __ldg(&freqs[f]);
+        const int nb = __ldg(&nbv[f]), kmi = __ldg(&kmiv[f]), kma = __ldg(&kmav[f]);
+        const int tot = n_bands * nb;
+        double* ybin = sh;
+        double* rbin = sh + tot;
+        double* cbin = sh + 2 * tot;
 
         for (int b = tid; b < tot; b += blockDim.x) { ybin[b] = 0; rbin[b] = 0; cbin[b] = 0; }
         __syncthreads();

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ["BLSResult", "SearchOptions", "SegmentRecord"]
+__all__ = ["BLSResult", "SearchOptions"]
 
 from dataclasses import dataclass
 
@@ -10,24 +10,6 @@ import numpy as np
 import numpy.typing as npt
 
 Array = npt.NDArray[np.float64]
-
-
-@dataclass(frozen=True)
-class SegmentRecord:
-    """One searched frequency segment: its range, size and duration/bin settings.
-
-    ``q_min``/``q_max`` are the duty-cycle limits the segment was *searched* with. For a
-    density search ``q_max`` may have been widened (``widened=True``) so that a whole
-    number of bins fits. ``nbins`` is ``None`` for the unbinned sparse search.
-    """
-
-    f_min: float
-    f_max: float
-    n_freqs: int
-    q_min: float
-    q_max: float
-    nbins: int | None = None
-    widened: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,10 +83,10 @@ class BLSResult:
     evaluated:
         Boolean array over :attr:`frequency`, or ``None`` when every frequency was
         evaluated. For a coarse-to-fine search the False entries hold interpolated power.
-    segments:
-        One :class:`SegmentRecord` per searched frequency segment (a single record for a
-        fixed-``q`` search), or ``None``. This is a compact record of the widths actually
-        searched; per-frequency bounds can be derived from it.
+    q_min, q_max, nbins, widened:
+        Per frequency: the duty-cycle limits and bin count searched (``nbins`` is ``None``
+        for the sparse search), and whether a range was widened so that a whole number of
+        bins fits. ``None`` for results built by hand.
     """
 
     frequency: Array
@@ -120,21 +102,32 @@ class BLSResult:
     band_chi2_red: Array | None = None
     method: str | None = None
     backend: str | None = None
-    segments: tuple[SegmentRecord, ...] | None = None
     options: SearchOptions | None = None
     evaluated: npt.NDArray[np.bool_] | None = None
+    q_min: Array | None = None
+    q_max: Array | None = None
+    nbins: npt.NDArray[np.int32] | None = None
+    widened: npt.NDArray[np.bool_] | None = None
 
     def q_bounds(self, frequency: Array | float) -> tuple[Array, Array]:
-        """``(q_min, q_max)`` the search used at ``frequency`` (from :attr:`segments`).
+        """``(q_min, q_max)`` the search used at ``frequency``.
 
-        Frequencies in no segment's range (or a result without segments) give NaN.
+        The values of the nearest searched frequency; frequencies outside the searched
+        range (or a result without duration ranges) give NaN.
         """
         f = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
         lo = np.full(f.shape, np.nan)
         hi = np.full(f.shape, np.nan)
-        for seg in self.segments or ():
-            inside = (f >= seg.f_min) & (f <= seg.f_max)
-            lo[inside], hi[inside] = seg.q_min, seg.q_max
+        if self.q_min is None or self.q_max is None:
+            return lo, hi
+        order = np.argsort(self.frequency, kind="stable")
+        grid = self.frequency[order]
+        right = np.clip(np.searchsorted(grid, f), 0, grid.size - 1)
+        left = np.maximum(right - 1, 0)
+        near = np.where(np.abs(grid[left] - f) <= np.abs(grid[right] - f), left, right)
+        inside = (f >= grid[0]) & (f <= grid[-1])
+        lo[inside] = self.q_min[order[near[inside]]]
+        hi[inside] = self.q_max[order[near[inside]]]
         return lo, hi
 
     @property
