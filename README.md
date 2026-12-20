@@ -187,6 +187,21 @@ A fixed `(q_min, q_max)` search (grey) covers the same widths at every period; t
   Segments are cheap: on a 710k-frequency test, 1.02 (158 segments) ran as fast as 1.25
   (14 segments), with the same noise floor and recovery.
 
+* `bins_per_qmin` (default 5) and `max_nbins` (default 500) set the automatic bin count of
+  the binned methods.
+
+**White-dwarf hosts.** The density is about 3e5 solar and the companion is often larger than
+the star, so set `duration_range` from the radius ratio `k = R_comp / R_wd`: the eclipse
+lasts up to about `(1 + k)` central point-transit durations. For giant planets and brown
+dwarfs around a 0.6 Msun white dwarf:
+
+```python
+prior = DensityPrior(density_range=(1e5, 8e5), duration_range=(2.0, 14.0),
+                     q_floor=5e-4, bins_per_qmin=3, max_nbins=6000)
+res = bls((t, flux, dflux), p_min=0.1, p_max=16, method="fast",
+          config=SearchConfig(density_prior=prior, sign="negative"))
+```
+
 The grid then has a step that follows the minimum duration (uniform in `f^(1/3)`), 9-70x
 fewer points than a uniform grid resolving the same narrowest box. `res.segments` records
 the width range and bin count used on each stretch of the grid. `power` is maximised over
@@ -265,7 +280,7 @@ binned functions.
 | `bls(data, frequencies, method=, backend=, config=)` | `multiband_bls` | any search, one or several bands, CPU or GPU |
 | `bls_prepare(data, method=, backend=)` | `multiband_bls` | validate/weight/upload once for repeated `bls` calls |
 | `SearchConfig(q_min, q_max, nbins, min_points, sign, density_prior)` | `multiband_bls` | search settings shared by grid and search |
-| `DensityPrior(density_range, duration_range, q_cap, q_step, q_floor)` | `multiband_bls` | period-dependent duration range and grid from a stellar-density range |
+| `DensityPrior(density_range, duration_range, q_cap, q_step, q_floor, bins_per_qmin, max_nbins)` | `multiband_bls` | period-dependent duration range and grid from a stellar-density range |
 
 ### Helpers
 

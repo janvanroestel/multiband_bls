@@ -11,6 +11,7 @@ from multiband_bls import (
     bls,
     density_duration_bounds,
     density_frequency_grid,
+    gpu_available,
 )
 from multiband_bls.density import RHO_SUN, central_duration_fraction
 from multiband_bls.engine import (
@@ -102,6 +103,42 @@ def test_unrepresentable_width_range_is_widened():
     ((_, spec),) = prior.segments(np.array([1.0]), binned=True)
     assert spec.q_max > spec.q_min
     assert np.ceil(spec.q_min * spec.nbins - 1e-9) <= np.floor(spec.q_max * spec.nbins + 1e-9)
+
+
+def test_default_bins_match_auto_nbins():
+    freqs = np.geomspace(0.05, 20.0, 400)
+    for _, spec in _prior().segments(freqs, binned=True):
+        assert spec.nbins == min(max(round(5.0 / spec.q_min), 50), 500)
+
+
+def test_max_nbins_and_bins_per_qmin_set_the_bin_count():
+    # white-dwarf host: rho ~ 3e5 solar, giant companion -> q ~ 4e-4 at 16 d
+    prior = DensityPrior((2.9e5, 2.9e5), (2.0, 14.0), bins_per_qmin=3.0, max_nbins=8000)
+    segs = prior.segments(np.array([1.0 / 16.0, 1.0, 10.0]), binned=True)
+    for _, spec in segs:
+        assert spec.nbins == min(max(round(3.0 / spec.q_min), 50), 8000)
+    assert max(spec.nbins for _, spec in segs) > 500
+    for kw in ({"bins_per_qmin": 0.5}, {"bins_per_qmin": np.nan}, {"max_nbins": 10},
+               {"max_nbins": 600.5}):
+        with pytest.raises(ValueError):
+            DensityPrior(RHO, **kw)
+
+
+@pytest.mark.skipif(not gpu_available(), reason="needs CuPy and a CUDA device")
+def test_gpu_fast_with_thousands_of_bins_matches_cpu():
+    rng = np.random.default_rng(11)
+    period = 3.0
+    t = _transit(period, 1.0, rng, n=1500)[0]
+    q = 0.003  # a white-dwarf-like narrow eclipse
+    y = 1.0 - 0.5 * (((t / period + 0.2) % 1.0) < q) + rng.normal(0.0, 0.02, t.size)
+    prior = DensityPrior((2.9e5, 2.9e5), (2.0, 14.0), bins_per_qmin=3.0, max_nbins=6000)
+    freqs = 1.0 / period + np.arange(-200, 201) * 1e-6
+    cfg = SearchConfig(density_prior=prior, sign="negative")
+    gpu = bls((t, y, np.full(t.size, 0.02)), freqs, method="fast", backend="gpu", config=cfg)
+    cpu = bls((t, y, np.full(t.size, 0.02)), freqs, method="fast", backend="cpu", config=cfg)
+    assert max(s.nbins for s in gpu.segments) > 500
+    assert gpu.best_period == pytest.approx(period, rel=1e-3)
+    np.testing.assert_allclose(gpu.power, cpu.power, rtol=1e-3, atol=1e-4)
 
 
 def test_config_exclusivity_and_defaults():

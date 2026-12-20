@@ -12,7 +12,6 @@ from typing import Literal
 import numpy as np
 import numpy.typing as npt
 
-from ._prep import auto_nbins
 from ._validate import _check_fraction
 from .density import density_duration_bounds, density_frequency_grid
 from .engine import SegmentSpec
@@ -28,7 +27,7 @@ Backend = Literal["cpu", "gpu", "auto"]
 #: brightening), ``"negative"`` = below baseline (fluxes: transits/eclipses).
 Sign = Literal["both", "positive", "negative"]
 
-_MAX_AUTO_NBINS = 500  # upper clip of auto_nbins
+_MIN_AUTO_NBINS, _MAX_AUTO_NBINS = 50, 500  # default clips, as reference.auto_nbins
 
 
 @dataclass(frozen=True)
@@ -56,6 +55,11 @@ class DensityPrior:
         you can detect, and coarsens the frequency grid at long periods accordingly.
     q_step :
         A segment ends once ``q_lo`` or ``q_hi`` has grown by this factor.
+    bins_per_qmin, max_nbins :
+        Automatic bin count of the binned methods, per segment:
+        ``round(bins_per_qmin / q_min)`` clipped to ``[50, max_nbins]``. Compact hosts such
+        as white dwarfs need ``max_nbins`` in the thousands; on the GPU the shared memory
+        bounds it. Ignored when ``nbins`` is given.
     """
 
     density_range: tuple[float, float]
@@ -63,8 +67,16 @@ class DensityPrior:
     q_cap: float = 0.25
     q_step: float = 1.05
     q_floor: float | None = None
+    bins_per_qmin: float = 5.0
+    max_nbins: int = _MAX_AUTO_NBINS
 
     def __post_init__(self) -> None:
+        if not (math.isfinite(self.bins_per_qmin) and self.bins_per_qmin >= 1.0):
+            raise ValueError(f"bins_per_qmin must be >= 1, got {self.bins_per_qmin!r}.")
+        if (isinstance(self.max_nbins, bool) or not isinstance(self.max_nbins, int)
+                or self.max_nbins < _MIN_AUTO_NBINS):
+            raise ValueError(
+                f"max_nbins must be an integer >= {_MIN_AUTO_NBINS}, got {self.max_nbins!r}.")
         density_duration_bounds(np.array([1.0]), self.density_range, self.duration_range,
                                 self.q_cap, self.q_floor)  # validates the ranges
         if not self.q_step > 1.0:
@@ -88,14 +100,15 @@ class DensityPrior:
 
         Returns ``(indices into freqs, SegmentSpec)`` pairs. ``q_min``/``q_max`` are the
         lower bound at the segment's lowest frequency and the upper bound at its highest.
-        For binned methods ``nbins`` defaults to ``auto_nbins`` per segment (clipped to 500,
-        noted once in the log); if no whole number of bins then fits ``[q_min, q_max]``,
-        ``q_max`` is widened to the nearest representable width so that every backend
-        searches the segment the same way. Widening never crosses ``q_cap``: at the cap
-        ``q_min`` is lowered to the widest whole bin below it instead (only an ``nbins``
-        too small for any width ``<= q_cap`` exceeds it). A collapsed range for the sparse
-        search (``q_min == q_max``, e.g. ``q_floor == q_cap``) gets ``q_min = q_max /
-        q_step``. Either adjustment sets ``SegmentSpec.widened``.
+        For binned methods ``nbins`` defaults to ``bins_per_qmin / q_min`` per segment,
+        clipped to ``[50, max_nbins]`` (hitting the upper clip is noted once in the log); if
+        no whole number of bins then fits ``[q_min, q_max]``, ``q_max`` is widened to the
+        nearest representable width so that every backend searches the segment the same way.
+        Widening never crosses ``q_cap``: at the cap ``q_min`` is lowered to the widest whole
+        bin below it instead (only an ``nbins`` too small for any width ``<= q_cap`` exceeds
+        it). A collapsed range for the sparse search (``q_min == q_max``, e.g.
+        ``q_floor == q_cap``) gets ``q_min = q_max / q_step``. Either adjustment sets
+        ``SegmentSpec.widened``.
         """
         order = np.argsort(freqs, kind="stable")
         f_sorted = freqs[order]
@@ -120,13 +133,13 @@ class DensityPrior:
             q_min, q_max = float(q_lo[s]), float(q_hi[e - 1])
             nb = nbins
             if binned and nb is None:
-                wanted = round(5.0 / q_min)
-                nb = auto_nbins(max(q_min, 5.0 / _MAX_AUTO_NBINS))
-                if wanted > _MAX_AUTO_NBINS and not capped_logged:
+                wanted = round(self.bins_per_qmin / q_min)
+                nb = max(_MIN_AUTO_NBINS, min(wanted, self.max_nbins))
+                if wanted > self.max_nbins and not capped_logged:
                     logger.info(
                         "density prior: narrowest allowed duty cycle (%.2g) needs %d bins "
-                        "for 5 bins per transit; using %d. Pass nbins to override.",
-                        q_min, wanted, _MAX_AUTO_NBINS)
+                        "for %g bins per transit; using %d. Raise max_nbins or pass nbins.",
+                        q_min, wanted, self.bins_per_qmin, self.max_nbins)
                     capped_logged = True
             widened = False
             if nb is not None:

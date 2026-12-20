@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `DensityPrior(bins_per_qmin=..., max_nbins=...)`: control the automatic bin count (defaults 5 and 500, results unchanged); needed for compact hosts such as white dwarfs.
+
 ## [0.3.2] — 2026-11-19
 
 ### Fixed
