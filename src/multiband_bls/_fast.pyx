@@ -67,8 +67,8 @@ cdef _check_phase_int32(double[::1] t, double[::1] freqs):
 
 
 def eebls_fast_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
-                    double[::1] freqs, cnp.int32_t[::1] nbins, cnp.int32_t[::1] widths,
-                    cnp.int32_t[::1] offsets, cnp.int32_t[::1] profile,
+                    double[::1] freqs, const cnp.int32_t[::1] nbins, const cnp.int32_t[::1] widths,
+                    const cnp.int32_t[::1] offsets, const cnp.int32_t[::1] profile,
                     long long min_points, double sign=0.0):
     """Periodogram ``SR^2`` of the single-band prefix-sum BLS over ``freqs``.
 
@@ -110,8 +110,8 @@ def eebls_fast_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
 
 def meebls_fast_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
                      cnp.int32_t[::1] band, int n_bands, double[::1] freqs,
-                     cnp.int32_t[::1] nbins, cnp.int32_t[::1] widths,
-                     cnp.int32_t[::1] offsets, cnp.int32_t[::1] profile,
+                     const cnp.int32_t[::1] nbins, const cnp.int32_t[::1] widths,
+                     const cnp.int32_t[::1] offsets, const cnp.int32_t[::1] profile,
                      long long min_points, double[::1] band_w,
                      double[::1] band_n, double sign=0.0):
     """Periodogram ``sum_b W_b s_b^2 / (r_b (1 - r_b))`` of the multiband
@@ -157,9 +157,9 @@ def meebls_fast_grid(double[::1] t, double[::1] wx, double[::1] w_hat,
 
 
 def fast_windows(double[::1] t, double[::1] wx, double[::1] w_hat, cnp.int32_t[::1] band,
-                 int n_bands, double[::1] freqs, cnp.int32_t[::1] nbins,
-                 cnp.int32_t[::1] widths, cnp.int32_t[::1] offsets,
-                 cnp.int32_t[::1] profile, long long min_points, double[::1] band_w,
+                 int n_bands, double[::1] freqs, const cnp.int32_t[::1] nbins,
+                 const cnp.int32_t[::1] widths, const cnp.int32_t[::1] offsets,
+                 const cnp.int32_t[::1] profile, long long min_points, double[::1] band_w,
                  double[::1] band_n, double sign=0.0, bint multiband=False):
     """Best window of the fast search at each of a few frequencies.
 

@@ -267,6 +267,8 @@ def _search_plan(data: Any, plan: SearchPlan, rescale_errors: bool, n_threads: i
     opts = plan.options(n_threads=_check_n_threads(n_threads, "bls"),
                         compute_n_bands_used=compute_n_bands_used)
     info = SearchOptions(rescale_errors=rescale_errors, requested_backend=plan.backend)
+    if plan.backend == "gpu":
+        plan.device_frequencies()
     return execute(impl, prep, plan.frequencies.copy(), plan.spec, opts, info)
 
 

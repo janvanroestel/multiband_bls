@@ -10,7 +10,7 @@ from __future__ import annotations
 __all__ = ["SearchPlan", "bls_plan"]
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -46,6 +46,14 @@ class SearchPlan:
                           sign=_check_sign(self.sign, "bls_plan"), sign_name=self.sign,
                           dlogq=self.dlogq, n_threads=n_threads,
                           compute_n_bands_used=compute_n_bands_used)
+
+    def device_frequencies(self) -> Any:
+        """The frequency grid on the GPU, uploaded once (the fast searches look it up here)."""
+        import cupy as cp
+
+        if "frequencies" not in self.spec.cache:
+            self.spec.cache["frequencies"] = cp.asarray(np.array(self.frequencies))
+        return self.spec.cache["frequencies"]
 
     def check_baseline(self, t: Array) -> float:
         """The baseline of ``t``; raise unless it is in ``(0, plan.baseline]``."""

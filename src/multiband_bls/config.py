@@ -120,14 +120,17 @@ class DensityPrior:
         ``q_cap``: at the cap ``q_min`` is lowered to the widest whole bin below it instead
         (only an ``nbins`` too small for any width ``<= q_cap`` exceeds it). A collapsed
         range for the sparse search (``q_min == q_max``, e.g. ``q_floor == q_cap``) gets
-        ``q_max = 1.05 q_min`` (or, at ``q_cap``, ``q_min = q_max / 1.05``). Either
+        ``q_min = q_max / 1.05`` (or, where that is below ``q_floor``, ``q_max = 1.05 q_min``).
+        Either
         adjustment sets ``widened``.
         """
         q_min, q_max = (np.array(q, dtype=np.float64, ndmin=1) for q in self.bounds(freqs))
         if not binned:
             widened = q_min >= q_max
-            # open upward (keeps q_floor); downward only where that would cross q_cap
-            up = widened & (q_min * _COLLAPSED_WIDEN <= self.q_cap)
+            # open downward; upward only where that would cross q_floor (and q_cap allows)
+            floor = 0.0 if self.q_floor is None else self.q_floor
+            up = (widened & (q_max / _COLLAPSED_WIDEN < floor)
+                  & (q_min * _COLLAPSED_WIDEN <= self.q_cap))
             q_max = np.where(up, q_min * _COLLAPSED_WIDEN, q_max)
             q_min = np.where(widened & ~up, q_max / _COLLAPSED_WIDEN, q_min)
             return DurationSpec(q_min, q_max, widened)
@@ -148,6 +151,7 @@ class DensityPrior:
             hi = np.minimum(nb, np.floor(q_max * nb + 1e-9)).astype(np.int64)
             return lo, hi
 
+        DurationSpec.check_nbins(nb)
         kmi, kma = bounds_in_bins()
         widened = kmi > kma
         if np.any(widened):

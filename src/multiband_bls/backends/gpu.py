@@ -326,7 +326,9 @@ class FastGpuSingle(_GpuBase):
         coarse = _coarse_active(freqs.size, opts.coarse_factor)
 
         def evaluate(i: npt.NDArray[np.intp]) -> Array:
-            f_d = cp.asarray(freqs[i] if coarse else freqs, dtype=cp.float64)
+            f_d = None if coarse else spec.cache.get("frequencies")  # a plan's upload
+            if f_d is None:
+                f_d = cp.asarray(freqs[i] if coarse else freqs, dtype=cp.float64)
             nb_d, widths_d, offsets_d, profile_d = tables
             if coarse:  # a subset of the frequencies: slice the per-frequency arrays
                 i_d = cp.asarray(i)
@@ -351,9 +353,7 @@ class FastGpuSingle(_GpuBase):
         self._launch(prep, cp.asarray(freqs, dtype=cp.float64),
                      _widths_on_device(spec, opts.dlogq), opts, power_d, kernel, shared,
                      arg_d, sums_d)
-        arg = cp.asnumpy(arg_d)
-        return (cp.asnumpy(power_d), arg[:, 0], arg[:, 1],
-                cp.asnumpy(sums_d).astype(np.float64))
+        return power_d, arg_d[:, 0], arg_d[:, 1], sums_d
 
     def refine(self, prep: Any, freq: float, spec: DurationSpec, opts: RunOptions) -> BestFit:
         h = prep.host
@@ -457,7 +457,9 @@ class FastGpuMulti(_GpuBase):
         k_out: list[npt.NDArray[np.int32]] = []
 
         def evaluate(i: npt.NDArray[np.intp]) -> Array:
-            f_d = cp.asarray(freqs[i] if coarse else freqs, dtype=cp.float64)
+            f_d = None if coarse else spec.cache.get("frequencies")  # a plan's upload
+            if f_d is None:
+                f_d = cp.asarray(freqs[i] if coarse else freqs, dtype=cp.float64)
             nf = int(f_d.size)
             nb_d, widths_d, offsets_d, profile_d = tables
             if coarse:  # a subset of the frequencies: slice the per-frequency arrays
@@ -489,9 +491,7 @@ class FastGpuMulti(_GpuBase):
         self._launch(prep, cp.asarray(freqs, dtype=cp.float64),
                      _widths_on_device(spec, opts.dlogq), opts, power_d,
                      cp.zeros(1, dtype=cp.int32), kernel, shared, arg_d, sums_d)
-        arg = cp.asnumpy(arg_d)
-        return (cp.asnumpy(power_d), arg[:, 0], arg[:, 1],
-                cp.asnumpy(sums_d).astype(np.float64))
+        return power_d, arg_d[:, 0], arg_d[:, 1], sums_d
 
     def refine(self, prep: Any, freq: float, spec: DurationSpec, opts: RunOptions) -> BestFit:
         h = prep.host

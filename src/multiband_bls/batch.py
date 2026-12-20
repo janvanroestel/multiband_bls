@@ -4,7 +4,8 @@ from __future__ import annotations
 
 __all__ = ["BatchResult", "bls_batch", "group_by_density"]
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +20,22 @@ Array = npt.NDArray[np.float64]
 IntArray = npt.NDArray[np.int64]
 
 _RANKS = ("delta_chi2", "normalised")
+#: peak device bytes per frequency and star of a batch, per ranking
+_BYTES_PER_FREQ = {"delta_chi2": 40, "normalised": 100}
+
+
+def _host(a: Any) -> Any:
+    return a.get() if hasattr(a, "get") else a
+
+
+@contextmanager
+def _for_star(index: int) -> Iterator[None]:
+    """Name the light curve in any input or capability error raised for it."""
+    try:
+        yield
+    except (ValueError, TypeError, KeyError) as exc:  # CapabilityError is a ValueError
+        kind = ValueError if isinstance(exc, KeyError) else type(exc)
+        raise kind(f"lightcurves[{index}]: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -154,14 +171,22 @@ def bls_batch(
     opts = plan.options(compute_n_bands_used=False)
     xp: Any = np
     f_d: Any = None
+    out_of_memory: tuple[type[BaseException], ...] = ()
+    chunk = int(chunk_size)
     if plan.backend == "gpu" and stars:
         import cupy
 
         xp = cupy
-        f_d = xp.asarray(freqs, dtype=xp.float64)
-        pool = xp.get_default_memory_pool()
-        free = xp.cuda.runtime.memGetInfo()[0] + pool.free_bytes()
-        chunk_size = min(chunk_size, max(1, int(0.25 * free // (40 * nf))))
+        f_d = plan.device_frequencies()
+        out_of_memory = (cupy.cuda.memory.OutOfMemoryError,)
+        pool = cupy.get_default_memory_pool()
+        free = cupy.cuda.runtime.memGetInfo()[0] + pool.free_bytes()
+        # per star: the periodogram arrays and the ranking temporaries (measured), and the
+        # suppression window of the peak selection
+        reach = peak_sep * float(plan.spec.q_min.max()) / plan.baseline
+        window = np.searchsorted(freqs, freqs + 2.0 * reach, side="right") - np.arange(nf)
+        per_star = _BYTES_PER_FREQ[rank] * nf + 48 * int(window.max())
+        chunk = min(chunk, max(1, int(0.25 * free // per_star)))
 
     n_band = 1 if labels is None else len(labels)
     shape = (n_stars, top_k)
@@ -176,11 +201,10 @@ def bls_batch(
     q_lo, nbins = plan.spec.q_min, plan.spec.nbins
     assert nbins is not None
 
-    for start in range(0, n_stars, int(chunk_size)):
-        rows = range(start, min(start + int(chunk_size), n_stars))
+    def search_chunk(rows: range) -> None:
         preps, baselines = [], np.zeros(len(rows))
         for j, i in enumerate(rows):
-            try:
+            with _for_star(i):
                 data = stars[i]
                 if labels is not None:
                     data = {k: data[k] for k in labels}
@@ -189,37 +213,47 @@ def bls_batch(
                      else np.concatenate([np.asarray(b[0], float) for b in data.values()]))
                 baselines[j] = plan.check_baseline(t)
                 impl.check_frequencies(prep, freqs, opts)
-            except ValueError as exc:  # CapabilityError included
-                raise type(exc)(f"lightcurves[{i}]: {exc}") from exc
             preps.append(prep)
 
         raw = xp.empty((len(rows), nf))
-        for j, prep in enumerate(preps):
-            if plan.backend == "gpu":
-                impl.launch(prep, f_d, plan.spec, opts, raw[j])
-            else:
-                raw[j] = impl.run(prep, freqs, plan.spec, opts).power
+        for j, (i, prep) in enumerate(zip(rows, preps, strict=True)):
+            with _for_star(i):
+                if plan.backend == "gpu":
+                    impl.launch(prep, f_d, plan.spec, opts, raw[j])
+                else:
+                    raw[j] = impl.run(prep, freqs, plan.spec, opts).power
         denom = xp.asarray([p.denom if p.denom > 0.0 else np.inf for p in preps])
-        power = raw / denom[:, None]
+        raw /= denom[:, None]
+        power = raw
         chi2 = np.array([p.chi2_flat for p in preps])
         delta = power * xp.asarray(chi2)[:, None]
         if periodograms is not None:
-            periodograms[rows.start:rows.stop] = power if xp is np else power.get()
+            periodograms[rows.start:rows.stop] = _host(power)
         score = delta if rank == "delta_chi2" else normalise_power(xp, delta, block_size)
-        picks = select_peaks(xp, score, power, freqs, q_lo, baselines, top_k, peak_sep,
-                             n_intervals)
+        picks_x = select_peaks(xp, score, power, freqs, q_lo, baselines, top_k, peak_sep,
+                               n_intervals)
+        values = xp.take_along_axis(score, xp.maximum(picks_x, 0), axis=1)
+        picks, values = _host(picks_x), _host(values)  # one transfer for the chunk
 
+        found, second = [], []  # second pass: queued for every star, fetched once
         for j, (i, prep) in enumerate(zip(rows, preps, strict=True)):
             chi2_flat[i], t_ref[i] = prep.chi2_flat, prep.t_offset
             idx = picks[j][picks[j] >= 0]
+            n_peaks[i] = idx.size
+            if idx.size:
+                floats["score"][i, : idx.size] = values[j][: idx.size]
+                found.append((i, prep, idx))
+                with _for_star(i):
+                    second.append(impl.windows(prep, freqs[idx], plan.spec.take(idx), opts))
+        if not found:
+            return
+        joined = [_host(xp.concatenate([w[a] for w in second])) for a in range(4)]
+        ends = np.cumsum([idx.size for _, _, idx in found])[:-1]
+        parts = [np.split(a, ends) for a in joined]
+
+        for (i, prep, idx), sr2, first, width, sums in zip(found, *parts, strict=True):
             m = idx.size
-            n_peaks[i] = m
-            if m == 0:
-                continue
-            sel = score[j][xp.asarray(idx)]
-            floats["score"][i, :m] = sel if xp is np else sel.get()
             f = freqs[idx]
-            sr2, first, width, sums = impl.windows(prep, f, plan.spec.take(idx), opts)
             nb = np.asarray(nbins[idx], dtype=np.int64)
             p = sr2 / prep.denom
             floats["frequency"][i, :m] = f
@@ -235,6 +269,7 @@ def bls_batch(
             ints["start_bin"][i, :m] = first
             ints["width_bins"][i, :m] = np.where(ok, width, -1)
             ints["nbins"][i, :m] = nb
+            sums = sums.astype(np.float64)
             count, s, r = sums[:, :, 0], sums[:, :, 1], sums[:, :, 2]
             d = r * (1.0 - r)
             measured = (ok[:, None] & (count >= 0.5) & (count < prep.band_n - 0.5)
@@ -242,6 +277,20 @@ def bls_batch(
             n_in[i, :m] = np.where(ok[:, None], np.rint(count), -1)
             depth[i, :m] = np.where(measured, s / np.where(measured, d, 1.0), np.nan) \
                 * prep.flux_scale
+
+    start = 0
+    while start < n_stars:
+        rows = range(start, min(start + chunk, n_stars))
+        try:
+            search_chunk(rows)
+        except out_of_memory:
+            if len(rows) == 1:
+                raise
+            chunk = len(rows) // 2
+        else:
+            start = rows.stop
+            continue
+        xp.get_default_memory_pool().free_all_blocks()  # after the traceback let go
 
     single = labels is None
     return BatchResult(

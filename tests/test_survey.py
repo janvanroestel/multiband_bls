@@ -143,6 +143,7 @@ def test_select_peaks_matches_brute_force(xp_name, top_k, sep, n_int):
     baselines = np.array([60.0, 25.0, 40.0])
     got = select_peaks(xp, xp.asarray(power.copy()), xp.asarray(power), freqs, q_lo,
                        baselines, top_k, sep, n_int)
+    got = got if xp is np else got.get()
     for s in range(3):
         want = _brute_peaks(power[s], power[s], freqs, q_lo, baselines[s], top_k, sep, n_int)
         assert list(got[s][got[s] >= 0]) == want
@@ -205,7 +206,8 @@ def test_batch_matches_single_searches(backend, multi):
             - np.sum(w[~inside] * y[~inside]) / w[~inside].sum()
         assert np.atleast_1d(out.depth[i, 0])[0] == pytest.approx(depth, rel=1e-4)
         mid = (out.t0[i, 0] - 0.4) / (1.1 + 0.7 * i) % 1.0  # transit starts at 0.4
-        assert mid == pytest.approx(0.02, abs=0.02)
+        # windows enclosing the same points tie: the epoch is only known to the window
+        assert mid == pytest.approx(0.02, abs=0.5 * out.q[i, 0] + 0.005)
     assert out.bands == (("g", "r") if multi else None)
     assert out.depth.shape == ((3, 5, 2) if multi else (3, 5))
     assert np.all(out.n_peaks == 5)
@@ -412,3 +414,124 @@ def test_each_frequency_alone_equals_the_whole_grid(backend, method, multi):
     if backend == "cpu" and method == "fast":
         threaded = bls(data, freqs, n_threads=4, **kw)
         np.testing.assert_array_equal(threaded.power, whole.power)
+
+
+# --------------------------------------------------------------------------- #
+# Regressions from the inspection                                              #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize("method", ["sparse", "binned", "fast"])
+def test_arbitrary_durations_are_independent_per_frequency(method, multi, backend):
+    """All ten implementations, random nbins/kmi/kma (or q range) per frequency."""
+    from multiband_bls.backends import get_implementation
+    from multiband_bls.engine import DurationSpec, RunOptions
+
+    if method == "sparse" and backend == "gpu":
+        pytest.skip("there is no GPU sparse search")
+    rng = np.random.default_rng(31)
+    data = _stars(rng, n=1, multi=multi)[0]
+    freqs = rng.uniform(0.2, 3.0, 9)
+    freqs[4] = freqs[1]
+    q_min = rng.uniform(0.01, 0.05, 9)
+    spec = DurationSpec(q_min, q_min * rng.uniform(1.5, 4.0, 9), np.zeros(9, dtype=bool))
+    if method != "sparse":
+        nb = rng.integers(40, 400, 9).astype(np.int32)
+        kmi = (1 + rng.integers(0, 5, 9)).astype(np.int32)
+        kma = (kmi + rng.integers(0, 30, 9)).astype(np.int32)
+        spec = DurationSpec(kmi / nb, kma / nb, spec.widened, nb, kmi, kma)
+    impl = get_implementation(method, backend, multi)
+    prep = impl.prepare(data, False)
+    opts = RunOptions(sign=-1.0, sign_name="negative", compute_n_bands_used=False)
+    whole = impl.run(prep, freqs, spec, opts).power
+    alone = [impl.run(prep, freqs[i:i + 1], spec.take([i]), opts).power[0] for i in range(9)]
+    np.testing.assert_allclose(whole, alone, rtol=1e-5)
+    assert np.all(whole > 0)
+    if method != "sparse":
+        coarse = impl.run(prep, freqs, spec,
+                          RunOptions(sign=-1.0, sign_name="negative", coarse_factor=3,
+                                     n_refine=1, compute_n_bands_used=False))
+        done = slice(None) if coarse.evaluated is None else coarse.evaluated
+        np.testing.assert_allclose(coarse.power[done], whole[done], rtol=1e-5)
+
+
+@pytest.mark.parametrize("floor, cap, upward", [(None, 0.25, False), (0.02, 0.25, True),
+                                                (0.02, 0.02, False)])
+def test_collapsed_sparse_range_opens_downward_unless_floored(floor, cap, upward):
+    prior = DensityPrior((1.0, 1.0), duration_range=(1.0, 1.0), q_cap=cap, q_floor=floor)
+    f = np.array([1e-4 if floor else 0.05])
+    q = prior.bounds(f)[0]
+    spec = prior.spec(f, binned=False)
+    assert spec.widened[0]
+    assert (spec.q_max[0] > q[0]) is np.True_ if upward else spec.q_max[0] == q[0]
+    assert spec.q_max[0] / spec.q_min[0] == pytest.approx(1.05)
+
+
+def test_width_tables_are_read_only_and_nbins_is_checked_before_narrowing():
+    from multiband_bls.engine import DurationSpec
+
+    plan = _plan()
+    for table in plan.spec.width_table(plan.dlogq):
+        with pytest.raises(ValueError):
+            table[0] = 10**6
+    for bad in (2**32 + 100, 0, 1.5):
+        with pytest.raises(ValueError, match="nbins"):
+            DurationSpec.fixed(3, 0.01, 0.1, bad)
+        with pytest.raises(ValueError):
+            PRIOR.spec(np.array([1.0]), binned=True, nbins=bad)
+
+
+@pytest.mark.parametrize("xp_name", ["numpy", pytest.param("cupy", marks=GPU.marks)])
+@pytest.mark.parametrize("value", [np.inf, np.nan])
+def test_non_finite_power_is_never_a_peak(xp_name, value):
+    from multiband_bls.peaks import select_peaks
+
+    xp = pytest.importorskip(xp_name)
+    freqs = np.linspace(0.5, 1.0, 20)
+    power = np.full((1, 20), 0.1)
+    power[0, 7] = value
+    got = select_peaks(xp, xp.zeros((1, 20)), xp.asarray(power), freqs, np.full(20, 0.01),
+                       np.array([10.0]), 20, 0.0, 1)
+    got = got if xp is np else got.get()
+    assert 7 not in got[0] and (got[0] >= 0).sum() == 19
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_batch_names_the_star_that_fails_late(backend, monkeypatch):
+    from multiband_bls.backends import get_implementation
+    from multiband_bls.engine import CapabilityError
+
+    stars = _stars(np.random.default_rng(1), n=2)
+    plan = _plan(backend)
+    with pytest.raises(TypeError, match=r"lightcurves\[1\]"):
+        mb.bls_batch([stars[0], None], plan)
+    impl = type(get_implementation("fast", backend, False))
+
+    def fail(*args, **kwargs):
+        raise CapabilityError("no shared memory")
+
+    monkeypatch.setattr(impl, "windows", fail)
+    with pytest.raises(CapabilityError, match=r"lightcurves\[0\].*shared memory"):
+        mb.bls_batch(stars, plan)
+
+
+@pytest.mark.parametrize("backend", [GPU])
+def test_batch_halves_the_chunk_when_the_device_runs_out_of_memory(backend, monkeypatch):
+    import cupy as cp
+
+    import multiband_bls.batch as batch
+
+    stars = _stars(np.random.default_rng(1), n=3)
+    plan = _plan(backend)
+    want = mb.bls_batch(stars, plan, top_k=3)
+    real = batch.select_peaks
+
+    def small_device(xp, score, *args):
+        if score.shape[0] > 1:
+            raise cp.cuda.memory.OutOfMemoryError(1, 1)
+        return real(xp, score, *args)
+
+    monkeypatch.setattr(batch, "select_peaks", small_device)
+    got = mb.bls_batch(stars, plan, top_k=3)
+    np.testing.assert_allclose(got.frequency, want.frequency, rtol=1e-9)
+    assert np.all(got.n_peaks == 3)

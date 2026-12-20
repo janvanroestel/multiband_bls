@@ -83,6 +83,14 @@ class DurationSpec:
     def __len__(self) -> int:
         return int(self.q_min.shape[0])
 
+    @staticmethod
+    def check_nbins(nbins: Any) -> None:
+        """Raise unless ``nbins`` (before any narrowing to int32) is in the cores' range."""
+        nb = np.asarray(nbins)
+        if nb.dtype.kind not in "iu" or (nb.size and not (nb.min() >= 1
+                                                          and nb.max() <= _MAX_NBINS)):
+            raise ValueError(f"DurationSpec: nbins must be integers in [1, {_MAX_NBINS}].")
+
     @classmethod
     def fixed(cls, size: int, q_min: float, q_max: float,
               nbins: int | None = None) -> DurationSpec:
@@ -91,6 +99,7 @@ class DurationSpec:
         widened = np.zeros(size, dtype=bool)
         if nbins is None:
             return cls(lo, hi, widened)
+        cls.check_nbins(nbins)
         kmi, kma = width_bounds(nbins, q_min, q_max)  # raises if no whole width fits
         return cls(lo, hi, widened, np.full(size, nbins, np.int32),
                    np.full(size, kmi, np.int32), np.full(size, kma, np.int32))
@@ -122,11 +131,15 @@ class DurationSpec:
             pairs, run_profile = np.unique(packed[starts], return_inverse=True)
             inverse = np.repeat(run_profile.ravel(), np.diff(starts, append=packed.size))
             lists = [_log_widths(int(p >> 32), int(p & 0xFFFFFFFF), dlogq) for p in pairs]
-            offsets = np.zeros(len(lists) + 1, dtype=np.int32)
-            np.cumsum([w.size for w in lists], out=offsets[1:], dtype=np.int32)
+            ends = np.concatenate(([0], np.cumsum([w.size for w in lists], dtype=np.int64)))
+            if ends[-1] > np.iinfo(np.int32).max:
+                raise ValueError("DurationSpec: width table too large; raise dlogq.")
             widths = (np.concatenate(lists) if lists else np.empty(0)).astype(np.int32)
-            self.cache[key] = (np.ascontiguousarray(widths), offsets,
-                               np.ascontiguousarray(inverse, dtype=np.int32))
+            table = (np.ascontiguousarray(widths), ends.astype(np.int32),
+                     np.ascontiguousarray(inverse, dtype=np.int32))
+            for a in table:  # the compiled cores index with these unchecked
+                a.flags.writeable = False
+            self.cache[key] = table
         return self.cache[key]  # type: ignore[no-any-return]
 
 
@@ -181,7 +194,8 @@ class Prepared:
 
 
 #: ``(power, start_bin, width_bins, sums[freq, band, (count, sum wx, sum w)])`` of the best
-#: window at each of a few frequencies (fast methods; raw statistic, preprocessed units).
+#: window at each of a few frequencies (fast methods; raw statistic, preprocessed units),
+#: as arrays of the backend (CuPy arrays stay on the device).
 Windows = tuple[Array, "npt.NDArray[np.int32]", "npt.NDArray[np.int32]", Array]
 
 

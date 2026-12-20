@@ -64,7 +64,7 @@ def select_peaks(
     top_k: int,
     peak_sep: float,
     n_intervals: int,
-) -> np.ndarray:
+) -> Any:
     """Indices ``(n_stars, top_k)`` of the selected peaks, -1 in unused slots.
 
     ``score`` and ``power`` are ``(n_stars, nf)`` arrays of ``xp``; ``score`` is
@@ -73,8 +73,9 @@ def select_peaks(
     log period and their quotas sum to ``top_k``.
     """
     n_stars, nf = score.shape
-    out = np.full((n_stars, top_k), -1, dtype=np.int64)
-    score = xp.where(xp.isfinite(score) & (power > 0.0), score, -xp.inf)
+    out = xp.full((n_stars, top_k), -1, dtype=xp.int64)  # no host transfer in the loop
+    keep = xp.isfinite(score) & xp.isfinite(power) & (power > 0.0)
+    score = xp.where(keep, score, -xp.inf)
 
     log_f = np.log(freqs)
     width = (log_f[-1] - log_f[0]) / n_intervals
@@ -82,7 +83,8 @@ def select_peaks(
                 np.minimum(((log_f - log_f[0]) / width).astype(np.int64), n_intervals - 1))
     quota = np.full(n_intervals, top_k // n_intervals)
     quota[: top_k % n_intervals] += 1
-    used = np.zeros((n_stars, n_intervals), dtype=np.int64)
+    used = xp.zeros((n_stars, n_intervals), dtype=xp.int64)
+    quota_x = xp.asarray(quota)
 
     # the widest suppression radius bounds the index window around a pick
     reach = peak_sep * float(q_lo.max()) / float(baselines.min())
@@ -97,28 +99,17 @@ def select_peaks(
 
     for k in range(top_k):
         best = xp.argmax(score, axis=1)
-        value = score[rows, best]
-        found = np.asarray(_host(value)) > -np.inf
-        if not found.any():
-            break
-        picked = np.asarray(_host(best))
-        out[found, k] = picked[found]
+        found = score[rows, best] > -xp.inf  # a star without candidates is all -inf
+        out[:, k] = xp.where(found, best, -1)
         near = xp.clip(best[:, None] + offsets[None, :], 0, nf - 1)
         close = (xp.abs(f_x[near] - f_x[best][:, None])
                  < radius[:, None] * xp.maximum(q_x[near], q_x[best][:, None]))
         star = xp.broadcast_to(rows[:, None], near.shape)
         score[star, near] = xp.where(close, -xp.inf, score[star, near])
         score[rows, best] = -xp.inf  # also with a zero radius
-        stars = np.flatnonzero(found)
-        which = interval[picked[stars]]
-        used[stars, which] += 1
-        for j in np.unique(which):  # close intervals whose quota is now used up
-            full = stars[(which == j) & (used[stars, j] == quota[j])]
-            if full.size:
-                full_x = xp.asarray(full)
-                score[full_x] = xp.where(interval_x[None, :] == int(j), -xp.inf, score[full_x])
+        if n_intervals > 1:  # drop an interval whose quota is now used up
+            which = interval_x[best]
+            used[rows, which] += found
+            full = used[rows, which] == quota_x[which]
+            xp.copyto(score, -xp.inf, where=full[:, None] & (interval_x[None, :] == which[:, None]))
     return out
-
-
-def _host(a: Any) -> np.ndarray:
-    return a.get() if hasattr(a, "get") else a  # type: ignore[no-any-return]
