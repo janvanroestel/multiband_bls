@@ -85,11 +85,11 @@ def group_by_density(
     rho = np.asarray(rho_star, dtype=np.float64)
     if rho.ndim != 1 or not np.all(np.isfinite(rho) & (rho > 0.0)):
         raise ValueError("rho_star must be a 1-D array of finite positive densities.")
-    if not step > 1.0:
-        raise ValueError(f"step must be > 1, got {step!r}.")
+    if not (np.isfinite(step) and step > 1.0):
+        raise ValueError(f"step must be finite and > 1, got {step!r}.")
     if rho.size == 0:
         return []
-    key = np.floor(np.log(rho / rho.min()) / np.log(step)).astype(np.int64)
+    key = np.floor((np.log(rho) - np.log(rho.min())) / np.log(step))  # kept as float
     out = []
     for k in np.unique(key):
         idx = np.flatnonzero(key == k)
@@ -109,6 +109,21 @@ def _check_options(top_k: int, peak_sep: float, n_intervals: int, rank: str,
         raise ValueError(f"bls_batch: peak_sep must be finite and >= 0, got {peak_sep!r}.")
     if rank not in _RANKS:
         raise ValueError(f"bls_batch: rank must be one of {_RANKS}, got {rank!r}.")
+
+
+def _shortest_baseline(stars: Sequence[Any], plan: SearchPlan) -> float:
+    """The shortest usable baseline of the batch (bad light curves are reported later)."""
+    shortest = plan.baseline
+    for data in stars:
+        try:
+            bands = data.values() if isinstance(data, Mapping) else [data]
+            t = np.concatenate([np.asarray(b[0], dtype=np.float64) for b in bands])
+            span = float(np.ptp(t))
+        except (ValueError, TypeError, KeyError, IndexError):
+            continue
+        if 0.0 < span < shortest:
+            shortest = span
+    return shortest
 
 
 def _band_labels(lightcurves: Sequence[Any]) -> tuple[str, ...] | None:
@@ -177,13 +192,13 @@ def bls_batch(
         import cupy
 
         xp = cupy
-        f_d = plan.device_frequencies()
+        f_d = plan._device_frequencies()
         out_of_memory = (cupy.cuda.memory.OutOfMemoryError,)
         pool = cupy.get_default_memory_pool()
         free = cupy.cuda.runtime.memGetInfo()[0] + pool.free_bytes()
         # per star: the periodogram arrays and the ranking temporaries (measured), and the
         # suppression window of the peak selection
-        reach = peak_sep * float(plan.spec.q_min.max()) / plan.baseline
+        reach = peak_sep * float(plan.spec.q_min.max()) / _shortest_baseline(stars, plan)
         window = np.searchsorted(freqs, freqs + 2.0 * reach, side="right") - np.arange(nf)
         per_star = _BYTES_PER_FREQ[rank] * nf + 48 * int(window.max())
         chunk = min(chunk, max(1, int(0.25 * free // per_star)))

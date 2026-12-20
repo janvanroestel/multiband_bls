@@ -102,8 +102,8 @@ def bls(
     backend: Backend | None = None,
     config: SearchConfig | None = None,
     rescale_errors: bool = False,
-    oversample: float = 3.0,
-    dlogq: float = 0.3,
+    oversample: float | None = None,
+    dlogq: float | None = None,
     n_threads: int = 1,
     coarse_factor: int = 1,
     n_refine: int = 20,
@@ -138,7 +138,7 @@ def bls(
     rescale_errors :
         Multiband only: scale each band's ``dy`` so its flat-model chi^2/dof is 1.
     oversample :
-        Frequency steps per peak width when the grid is built here.
+        Frequency steps per peak width when the grid is built here (default 3).
     dlogq, coarse_factor, n_refine :
         ``"fast"`` only: log-width spacing and the coarse-to-fine frequency search.
     n_threads :
@@ -157,11 +157,14 @@ def bls(
                  "method": method not in (None, "fast"),
                  "backend": backend not in (None, plan.backend),
                  "coarse_factor": coarse_factor != 1,
-                 "dlogq": dlogq not in (0.3, plan.dlogq)}
+                 "n_refine": n_refine != 20, "oversample": oversample is not None,
+                 "dlogq": dlogq not in (None, plan.dlogq)}
         if any(clash.values()):
             raise ValueError("bls(plan=...) takes these from the plan; do not pass "
                              f"{[k for k, v in clash.items() if v]}.")
         return _search_plan(data, plan, rescale_errors, n_threads, compute_n_bands_used)
+    oversample = 3.0 if oversample is None else oversample
+    dlogq = 0.3 if dlogq is None else dlogq
     cfg = SearchConfig() if config is None else config
     snap = data if isinstance(data, PreparedData) else None
     if snap is not None:
@@ -268,7 +271,7 @@ def _search_plan(data: Any, plan: SearchPlan, rescale_errors: bool, n_threads: i
                         compute_n_bands_used=compute_n_bands_used)
     info = SearchOptions(rescale_errors=rescale_errors, requested_backend=plan.backend)
     if plan.backend == "gpu":
-        plan.device_frequencies()
+        plan._device_frequencies()
     return execute(impl, prep, plan.frequencies.copy(), plan.spec, opts, info)
 
 

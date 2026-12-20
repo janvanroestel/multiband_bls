@@ -273,7 +273,8 @@ def test_plan_is_isolated_and_rejects_conflicting_arguments():
     with pytest.raises(ValueError):
         plan.frequencies[0] = 1.0
     for kw in ({"frequencies": freqs}, {"p_min": 1.0}, {"config": CFG}, {"method": "binned"},
-               {"backend": "gpu"}, {"coarse_factor": 2}, {"dlogq": 0.1}):
+               {"backend": "gpu"}, {"coarse_factor": 2}, {"dlogq": 0.1}, {"n_refine": 3},
+               {"oversample": 3.0}):
         with pytest.raises(ValueError, match="plan"):
             bls(stars[0], plan=plan, **kw)
     snap = mb.bls_prepare(stars[0], method="fast")
@@ -479,6 +480,9 @@ def test_width_tables_are_read_only_and_nbins_is_checked_before_narrowing():
             DurationSpec.fixed(3, 0.01, 0.1, bad)
         with pytest.raises(ValueError):
             PRIOR.spec(np.array([1.0]), binned=True, nbins=bad)
+    for bad in (100.5, True):  # would be representable after truncation
+        with pytest.raises(ValueError, match="nbins"):
+            PRIOR.spec(np.array([1.0]), binned=True, nbins=bad)
 
 
 @pytest.mark.parametrize("xp_name", ["numpy", pytest.param("cupy", marks=GPU.marks)])
@@ -533,5 +537,30 @@ def test_batch_halves_the_chunk_when_the_device_runs_out_of_memory(backend, monk
 
     monkeypatch.setattr(batch, "select_peaks", small_device)
     got = mb.bls_batch(stars, plan, top_k=3)
-    np.testing.assert_allclose(got.frequency, want.frequency, rtol=1e-9)
+    # not the frequencies: tied neighbours can swap between GPU runs
+    np.testing.assert_allclose(got.delta_chi2, want.delta_chi2, rtol=1e-4)
     assert np.all(got.n_peaks == 3)
+
+
+def test_plan_dlogq_and_private_state():
+    stars = _stars(np.random.default_rng(3), n=1)
+    plan = mb.bls_plan(baseline=60.0, p_min=0.5, p_max=2.0, dlogq=0.1)
+    bls(stars[0], plan=plan, dlogq=0.1)
+    with pytest.raises(ValueError, match="dlogq"):
+        bls(stars[0], plan=plan, dlogq=0.3)
+    assert not hasattr(plan.spec, "cache") and not hasattr(plan, "device_frequencies")
+
+
+def test_group_by_density_extreme_range_and_infinite_step():
+    groups = mb.group_by_density(np.array([1e-300, 1e300, 1.0]))
+    assert [g[2].tolist() for g in groups] == [[0], [2], [1]]
+    with pytest.raises(ValueError):
+        mb.group_by_density(np.array([1.0]), step=np.inf)
+
+
+def test_chunk_sizing_uses_the_shortest_light_curve():
+    from multiband_bls.batch import _shortest_baseline
+
+    t = np.linspace(0.0, 2.0, 10)
+    stars = [(t, t, t), (10 * t, t, t), None, {"g": (t / 4, t, t), "r": (t / 2, t, t)}]
+    assert _shortest_baseline(stars, _plan()) == pytest.approx(1.0)

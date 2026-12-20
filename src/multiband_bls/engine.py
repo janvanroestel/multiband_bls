@@ -62,7 +62,8 @@ class DurationSpec:
     nbins: IntArray | None = None
     kmi: IntArray | None = None
     kma: IntArray | None = None
-    cache: dict[Any, Any] = field(default_factory=dict, repr=False)  # derived tables
+    #: derived tables, private: the compiled cores index with them unchecked
+    _cache: dict[Any, Any] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         size = self.q_min.shape[0]
@@ -123,7 +124,7 @@ class DurationSpec:
         frequencies with the same ``(kmi, kma)`` share a profile. Built once per ``dlogq``.
         """
         key = ("widths", float(dlogq))
-        if key not in self.cache:
+        if key not in self._cache:
             assert self.kmi is not None and self.kma is not None
             packed = (self.kmi.astype(np.int64) << 32) | self.kma.astype(np.int64)
             # neighbouring frequencies share (kmi, kma): sort only the runs, not every entry
@@ -139,8 +140,8 @@ class DurationSpec:
                      np.ascontiguousarray(inverse, dtype=np.int32))
             for a in table:  # the compiled cores index with these unchecked
                 a.flags.writeable = False
-            self.cache[key] = table
-        return self.cache[key]  # type: ignore[no-any-return]
+            self._cache[key] = table
+        return self._cache[key]  # type: ignore[no-any-return]
 
 
 @dataclass(frozen=True)

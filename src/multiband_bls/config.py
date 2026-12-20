@@ -134,6 +134,8 @@ class DensityPrior:
             q_max = np.where(up, q_min * _COLLAPSED_WIDEN, q_max)
             q_min = np.where(widened & ~up, q_max / _COLLAPSED_WIDEN, q_min)
             return DurationSpec(q_min, q_max, widened)
+        if nbins is not None:
+            DurationSpec.check_nbins(nbins)
         if nbins is None:
             wanted = np.round(self.bins_per_qmin / q_min)
             nb = np.clip(wanted, _MIN_AUTO_NBINS, self.max_nbins).astype(np.int64)

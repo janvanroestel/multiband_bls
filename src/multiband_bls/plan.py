@@ -47,13 +47,13 @@ class SearchPlan:
                           dlogq=self.dlogq, n_threads=n_threads,
                           compute_n_bands_used=compute_n_bands_used)
 
-    def device_frequencies(self) -> Any:
+    def _device_frequencies(self) -> Any:
         """The frequency grid on the GPU, uploaded once (the fast searches look it up here)."""
         import cupy as cp
 
-        if "frequencies" not in self.spec.cache:
-            self.spec.cache["frequencies"] = cp.asarray(np.array(self.frequencies))
-        return self.spec.cache["frequencies"]
+        if "frequencies" not in self.spec._cache:
+            self.spec._cache["frequencies"] = cp.asarray(np.array(self.frequencies))
+        return self.spec._cache["frequencies"]
 
     def check_baseline(self, t: Array) -> float:
         """The baseline of ``t``; raise unless it is in ``(0, plan.baseline]``."""

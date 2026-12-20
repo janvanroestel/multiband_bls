@@ -109,24 +109,24 @@ class _GpuBase(Implementation):
 
 def _bins_on_device(spec: DurationSpec) -> tuple[Any, Any, Any]:
     """``(nbins, kmi, kma)`` as device arrays, uploaded once per spec."""
-    if "bins_dev" not in spec.cache:
+    if "bins_dev" not in spec._cache:
         import cupy as cp
 
-        spec.cache["bins_dev"] = tuple(
+        spec._cache["bins_dev"] = tuple(
             cp.asarray(a, dtype=cp.int32) for a in (spec.nbins, spec.kmi, spec.kma))
-    return spec.cache["bins_dev"]  # type: ignore[no-any-return]
+    return spec._cache["bins_dev"]  # type: ignore[no-any-return]
 
 
 def _widths_on_device(spec: DurationSpec, dlogq: float) -> tuple[Any, Any, Any, Any]:
     """``(nbins, widths, offsets, profile)`` as device arrays, uploaded once per spec."""
     key = ("widths_dev", float(dlogq))
-    if key not in spec.cache:
+    if key not in spec._cache:
         import cupy as cp
 
         widths, offsets, profile = spec.width_table(dlogq)
-        spec.cache[key] = (_bins_on_device(spec)[0], cp.asarray(widths), cp.asarray(offsets),
+        spec._cache[key] = (_bins_on_device(spec)[0], cp.asarray(widths), cp.asarray(offsets),
                            cp.asarray(profile))
-    return spec.cache[key]  # type: ignore[no-any-return]
+    return spec._cache[key]  # type: ignore[no-any-return]
 
 
 def _check_shared(shared: int, kernel: Any, name: str, detail: str) -> None:
@@ -326,7 +326,7 @@ class FastGpuSingle(_GpuBase):
         coarse = _coarse_active(freqs.size, opts.coarse_factor)
 
         def evaluate(i: npt.NDArray[np.intp]) -> Array:
-            f_d = None if coarse else spec.cache.get("frequencies")  # a plan's upload
+            f_d = None if coarse else spec._cache.get("frequencies")  # a plan's upload
             if f_d is None:
                 f_d = cp.asarray(freqs[i] if coarse else freqs, dtype=cp.float64)
             nb_d, widths_d, offsets_d, profile_d = tables
@@ -457,7 +457,7 @@ class FastGpuMulti(_GpuBase):
         k_out: list[npt.NDArray[np.int32]] = []
 
         def evaluate(i: npt.NDArray[np.intp]) -> Array:
-            f_d = None if coarse else spec.cache.get("frequencies")  # a plan's upload
+            f_d = None if coarse else spec._cache.get("frequencies")  # a plan's upload
             if f_d is None:
                 f_d = cp.asarray(freqs[i] if coarse else freqs, dtype=cp.float64)
             nf = int(f_d.size)
