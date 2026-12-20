@@ -274,6 +274,10 @@ res = bls(lightcurve, plan=plan)          # one star, full periodogram
   frequency. `n_intervals` shares them over equal intervals in log period, so that the
   many short-period frequencies do not take every slot. `rank="normalised"` ranks by
   `(sqrt(Δχ²) - median) / MAD`, computed locally, instead of by `Δχ²`.
+* GPU periodograms can differ between identical runs at the float32 level. With sparse
+  data, neighbouring frequencies often enclose exactly the same points and tie; the pick
+  among them may then move by a grid step, which can also change which lower-ranked peaks
+  survive the separation cut. The CPU backend is deterministic.
 * Each peak carries its window: `start_bin`, `width_bins`, `nbins`, the number of points
   in transit, the depth and the mid-transit time `t0`.
 * On a laptop GPU (RTX 3050 Ti), 600 points over 2000 d and 566,000 frequencies take
